@@ -1,0 +1,15 @@
+{
+  "id": 42,
+  "iid": 7,
+  "project_id": 1,
+  "title": "Fix greeting",
+  "description": "Update Hello and add a C++ helper.",
+  "source_branch": "feature/greet",
+  "target_branch": "main",
+  "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "diff_refs": {
+    "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "start_sha": "cccccccccccccccccccccccccccccccccccccccc"
+  }
+}
