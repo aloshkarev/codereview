@@ -315,8 +315,19 @@ publish:
     markdown: crev-report.md
     sast_schema_version: "15.2.1"
 
+# Persistence for publish idempotency (T18). The store decides post/update/skip
+# /resolve; T19 talks to GitLab. Pruning is never automatic on open — call
+# PruneExpired / PruneClosed. Open MRs are never pruned.
+# omitted enabled is true; explicit false skips opening the database.
+# omitted busy_timeout is 5s; explicit 0s is rejected.
+# omitted prune.max_age is 720h (30 days after MarkClosed); explicit 0s is rejected.
+# path must be non-empty when enabled. CREV_STORE_PATH overrides path.
 store:
+  enabled: true
   path: .crev/state.db
+  busy_timeout: 5s
+  prune:
+    max_age: 720h
 
 log:
   level: info

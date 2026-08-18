@@ -12,6 +12,7 @@ func TestValidateDoesNotRequireGitLabToken(t *testing.T) {
 		GitLab: GitLab{URL: "https://gitlab.example.com"},
 		LLM:    LLM{BaseURL: "http://127.0.0.1:8000/v1", Timeout: Duration(120 * time.Second), StructuredOutput: StructuredOutputJSONSchema},
 		Review: Review{MinConfidence: 0.6, FailOn: "critical"},
+		Store:  Store{Path: ".crev/state.db"},
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate without token: %v", err)

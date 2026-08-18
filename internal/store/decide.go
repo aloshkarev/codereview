@@ -1,0 +1,178 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"time"
+
+	"gitlab.local/tools/codereview/internal/model"
+)
+
+type Action string
+
+const (
+	ActionPost      Action = "post"
+	ActionUpdate    Action = "update"
+	ActionSkip      Action = "skip"
+	ActionResolve   Action = "resolve"
+	ActionReconcile Action = "reconcile"
+)
+
+type DecideInput struct {
+	ProjectPath string
+	MRIID       int
+	HeadSHA     string
+	Findings    []model.Finding
+}
+
+type Decision struct {
+	Action   Action
+	Finding  model.Finding
+	Previous PublishedFinding
+}
+
+func FingerprintMarker(fp string) string {
+	return "<!-- crev:fp=" + fp + " -->"
+}
+
+func (s *Store) Decide(ctx context.Context, in DecideInput) ([]Decision, error) {
+	return s.decide(ctx, in, false)
+}
+
+func (s *Store) DecideAndClaim(ctx context.Context, in DecideInput) ([]Decision, error) {
+	return s.decide(ctx, in, true)
+}
+
+func (s *Store) decide(ctx context.Context, in DecideInput, claim bool) ([]Decision, error) {
+	for i, f := range in.Findings {
+		if f.Fingerprint == "" {
+			return nil, fmt.Errorf("store: finding %d path %q: %w", i, f.Path, ErrEmptyFingerprint)
+		}
+	}
+	if !claim {
+		stored, err := s.PublishedFor(ctx, in.ProjectPath, in.MRIID)
+		if err != nil {
+			return nil, err
+		}
+		return planDecisions(in, stored), nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("store: decide begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := time.Now().Unix()
+	if err := s.ensureMR(ctx, tx, in.ProjectPath, in.MRIID, now); err != nil {
+		return nil, err
+	}
+	stored, err := s.queryPublished(ctx, tx, `
+SELECT `+publishedCols+` FROM published_findings
+WHERE project_path = ? AND mr_iid = ?
+ORDER BY fingerprint
+`, in.ProjectPath, in.MRIID)
+	if err != nil {
+		return nil, fmt.Errorf("store: decide load: %w", err)
+	}
+	decs := planDecisions(in, stored)
+	for _, d := range decs {
+		if d.Action != ActionPost {
+			continue
+		}
+		_, err := tx.ExecContext(ctx, `
+INSERT INTO published_findings (
+	project_path, mr_iid, fingerprint, discussion_id, note_id, path, line, severity,
+	published_at, head_sha, status, claimed_at
+) VALUES (?, ?, ?, '', 0, ?, ?, ?, 0, ?, ?, ?)
+`, in.ProjectPath, in.MRIID, d.Finding.Fingerprint, d.Finding.Path, d.Finding.Line, string(d.Finding.Severity),
+			in.HeadSHA, string(StatusClaimed), now)
+		if err != nil {
+			return nil, fmt.Errorf("store: claim %s: %w", d.Finding.Fingerprint, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("store: decide commit: %w", err)
+	}
+	return decs, nil
+}
+
+func planDecisions(in DecideInput, stored []PublishedFinding) []Decision {
+	prev := make(map[string]PublishedFinding, len(stored))
+	for _, p := range stored {
+		prev[p.Fingerprint] = p
+	}
+	seen := make(map[string]struct{}, len(in.Findings))
+	var out []Decision
+	for _, f := range in.Findings {
+		if _, dup := seen[f.Fingerprint]; dup {
+			continue
+		}
+		seen[f.Fingerprint] = struct{}{}
+		p, ok := prev[f.Fingerprint]
+		if !ok {
+			out = append(out, Decision{Action: ActionPost, Finding: f})
+			continue
+		}
+		out = append(out, Decision{Action: actionForExisting(f, p), Finding: f, Previous: p})
+	}
+	var absent []PublishedFinding
+	for fp, p := range prev {
+		if _, ok := seen[fp]; ok {
+			continue
+		}
+		if p.Status == StatusResolved || p.Status == StatusDismissed {
+			continue
+		}
+		absent = append(absent, p)
+	}
+	sort.Slice(absent, func(i, j int) bool { return absent[i].Fingerprint < absent[j].Fingerprint })
+	for _, p := range absent {
+		out = append(out, Decision{Action: ActionResolve, Previous: p})
+	}
+	return out
+}
+
+func actionForExisting(f model.Finding, p PublishedFinding) Action {
+	switch p.Status {
+	case StatusDismissed:
+		return ActionSkip
+	case StatusClaimed:
+		if p.DiscussionID == "" && p.NoteID == 0 {
+			return ActionReconcile
+		}
+		return ActionUpdate
+	case StatusResolved:
+		return ActionUpdate
+	default:
+		if p.Path != f.Path || p.Line != f.Line || p.Severity != f.Severity {
+			return ActionUpdate
+		}
+		return ActionSkip
+	}
+}
+
+func (s *Store) ConfirmResolved(ctx context.Context, projectPath string, mrIID int, fingerprint string) error {
+	return s.setStatus(ctx, projectPath, mrIID, fingerprint, StatusResolved)
+}
+
+func (s *Store) ConfirmDismissed(ctx context.Context, projectPath string, mrIID int, fingerprint string) error {
+	return s.setStatus(ctx, projectPath, mrIID, fingerprint, StatusDismissed)
+}
+
+func (s *Store) setStatus(ctx context.Context, projectPath string, mrIID int, fingerprint string, st Status) error {
+	res, err := s.db.ExecContext(ctx, `
+UPDATE published_findings SET status = ? WHERE project_path = ? AND mr_iid = ? AND fingerprint = ?
+`, string(st), projectPath, mrIID, fingerprint)
+	if err != nil {
+		return fmt.Errorf("store: set status %s: %w", st, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: set status %s rows: %w", st, err)
+	}
+	if n == 0 {
+		return fmt.Errorf("store: set status %s: unknown fingerprint %s", st, fingerprint)
+	}
+	return nil
+}

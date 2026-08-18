@@ -171,6 +171,8 @@ const (
 	DefaultArchitectureMaxDepth     = 2
 	DefaultArchitectureMaxCallers   = 16
 	DefaultArchitecturePassTimeout  = 90 * time.Second
+	DefaultStoreBusyTimeout         = 5 * time.Second
+	DefaultStorePruneMaxAge         = 720 * time.Hour
 )
 
 func (t TriageConfig) PassCap() int {
@@ -356,8 +358,40 @@ type Artifacts struct {
 	SASTSchemaVersion string `yaml:"sast_schema_version"`
 }
 
+// Store is the T18 overlay. Pointers preserve omitted vs explicit zero
+// (Task 10): enabled: false and busy_timeout: 0s are operator choices
+// (the latter is rejected). Omitted enabled is on; omitted timeouts use
+// DefaultStoreBusyTimeout / DefaultStorePruneMaxAge.
 type Store struct {
-	Path string `yaml:"path"`
+	Enabled     *bool       `yaml:"enabled"`
+	Path        string      `yaml:"path"`
+	BusyTimeout *Duration   `yaml:"busy_timeout"`
+	Prune       PruneConfig `yaml:"prune"`
+}
+
+type PruneConfig struct {
+	MaxAge *Duration `yaml:"max_age"`
+}
+
+func (s Store) EnabledStore() bool {
+	if s.Enabled == nil {
+		return true
+	}
+	return *s.Enabled
+}
+
+func (s Store) BusyWait() time.Duration {
+	if s.BusyTimeout == nil {
+		return DefaultStoreBusyTimeout
+	}
+	return time.Duration(*s.BusyTimeout)
+}
+
+func (s Store) PruneAge() time.Duration {
+	if s.Prune.MaxAge == nil {
+		return DefaultStorePruneMaxAge
+	}
+	return time.Duration(*s.Prune.MaxAge)
 }
 
 type Log struct {
@@ -598,6 +632,22 @@ func (c *Config) Validate() error {
 	}
 	if err := c.validateArchitecture(); err != nil {
 		return err
+	}
+	if err := c.validateStore(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c *Config) validateStore() error {
+	if c.Store.EnabledStore() && c.Store.Path == "" {
+		return fmt.Errorf("store.path: must not be empty")
+	}
+	if c.Store.BusyTimeout != nil && *c.Store.BusyTimeout <= 0 {
+		return fmt.Errorf("store.busy_timeout: must be positive")
+	}
+	if c.Store.Prune.MaxAge != nil && *c.Store.Prune.MaxAge <= 0 {
+		return fmt.Errorf("store.prune.max_age: must be positive")
 	}
 	return nil
 }

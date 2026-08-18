@@ -1,0 +1,259 @@
+package store
+
+import (
+	"strings"
+	"testing"
+
+	"gitlab.local/tools/codereview/internal/model"
+)
+
+func TestDecideFirstRunPostsAll(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r1", "a.go", "x = 1", 4, model.SeverityMajor)
+	b := finding("r2", "b.go", "y = 2", 8, model.SeverityMinor)
+	decs, err := st.DecideAndClaim(ctx(), DecideInput{
+		ProjectPath: "p",
+		MRIID:       1,
+		HeadSHA:     "h1",
+		Findings:    []model.Finding{a, b},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 2 {
+		t.Fatalf("decisions = %d, want 2", len(decs))
+	}
+	for _, d := range decs {
+		if d.Action != ActionPost {
+			t.Errorf("fingerprint %s: action = %s, want post", d.Finding.Fingerprint, d.Action)
+		}
+	}
+}
+
+func TestDecideSecondIdenticalRunSkipsAll(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r1", "a.go", "x = 1", 4, model.SeverityMajor)
+	in := DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h1", Findings: []model.Finding{a}}
+	first, err := st.DecideAndClaim(ctx(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordPublished(ctx(), published(a, "p", 1, "h1")); err != nil {
+		t.Fatal(err)
+	}
+	in.HeadSHA = "h2"
+	second, err := st.DecideAndClaim(ctx(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != 1 || first[0].Action != ActionPost {
+		t.Fatalf("first = %+v, want post", first)
+	}
+	if len(second) != 1 || second[0].Action != ActionSkip {
+		t.Fatalf("second = %+v, want skip", second)
+	}
+}
+
+func TestDecideAbsentFindingResolves(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r1", "a.go", "x = 1", 4, model.SeverityMajor)
+	b := finding("r2", "b.go", "y = 2", 8, model.SeverityMinor)
+	if _, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h1", Findings: []model.Finding{a, b}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordPublished(ctx(), published(a, "p", 1, "h1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordPublished(ctx(), published(b, "p", 1, "h1")); err != nil {
+		t.Fatal(err)
+	}
+	decs, err := st.DecideAndClaim(ctx(), DecideInput{
+		ProjectPath: "p",
+		MRIID:       1,
+		HeadSHA:     "h2",
+		Findings:    []model.Finding{a},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawSkip, sawResolve bool
+	for _, d := range decs {
+		switch d.Action {
+		case ActionSkip:
+			if d.Finding.Fingerprint != a.Fingerprint {
+				t.Errorf("skip for unexpected %s", d.Finding.Fingerprint)
+			}
+			sawSkip = true
+		case ActionResolve:
+			if d.Previous.Fingerprint != b.Fingerprint {
+				t.Errorf("resolve previous = %s, want b", d.Previous.Fingerprint)
+			}
+			if d.Previous.DiscussionID == "" {
+				t.Error("resolve must carry discussion id for T19")
+			}
+			sawResolve = true
+		default:
+			t.Errorf("unexpected action %s", d.Action)
+		}
+	}
+	if !sawSkip || !sawResolve {
+		t.Fatalf("skip=%v resolve=%v in %+v", sawSkip, sawResolve, actionsOf(decs))
+	}
+	if err := st.ConfirmResolved(ctx(), "p", 1, b.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := st.AlreadyPublished(ctx(), "p", 1, b.Fingerprint)
+	if err != nil || !ok {
+		t.Fatalf("resolved row missing: ok=%v err=%v", ok, err)
+	}
+	if got.Status != StatusResolved {
+		t.Errorf("status = %s, want resolved", got.Status)
+	}
+}
+
+func TestDecideLineMovedSameFingerprintUpdates(t *testing.T) {
+	st := openTemp(t)
+	code := "if err != nil { return err }"
+	at10 := finding("nilerr", "f.go", code, 10, model.SeverityMajor)
+	at40 := finding("nilerr", "f.go", code, 40, model.SeverityMajor)
+	if at10.Fingerprint != at40.Fingerprint {
+		t.Fatalf("precondition: fingerprints differ: %s vs %s", at10.Fingerprint, at40.Fingerprint)
+	}
+	if _, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h1", Findings: []model.Finding{at10}}); err != nil {
+		t.Fatal(err)
+	}
+	rec := published(at10, "p", 1, "h1")
+	if err := st.RecordPublished(ctx(), rec); err != nil {
+		t.Fatal(err)
+	}
+	decs, err := st.DecideAndClaim(ctx(), DecideInput{
+		ProjectPath: "p",
+		MRIID:       1,
+		HeadSHA:     "h2",
+		Findings:    []model.Finding{at40},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 1 || decs[0].Action != ActionUpdate {
+		t.Fatalf("got %+v, want update", actionsOf(decs))
+	}
+	if decs[0].Previous.Line != 10 || decs[0].Finding.Line != 40 {
+		t.Errorf("update previous.line=%d finding.line=%d", decs[0].Previous.Line, decs[0].Finding.Line)
+	}
+	if decs[0].Previous.DiscussionID != rec.DiscussionID {
+		t.Error("update must carry the existing discussion id")
+	}
+}
+
+func TestDecideClaimedWithoutConfirmReconcilesNotPost(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	first, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h1", Findings: []model.Finding{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first[0].Action != ActionPost {
+		t.Fatalf("first action = %s", first[0].Action)
+	}
+	second, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: []model.Finding{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second) != 1 || second[0].Action != ActionReconcile {
+		t.Fatalf("after crash-before-confirm got %v, want reconcile", actionsOf(second))
+	}
+}
+
+func TestDecideRecordOutOfOrderDoesNotDuplicate(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(a, "p", 1, "h0")); err != nil {
+		t.Fatal(err)
+	}
+	decs, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h1", Findings: []model.Finding{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 1 || decs[0].Action != ActionSkip {
+		t.Fatalf("out-of-order record then decide got %v, want skip (not post)", actionsOf(decs))
+	}
+}
+
+func TestDecideEmptyFingerprintRejected(t *testing.T) {
+	st := openTemp(t)
+	_, err := st.DecideAndClaim(ctx(), DecideInput{
+		ProjectPath: "p",
+		MRIID:       1,
+		Findings:    []model.Finding{{RuleID: "r", Path: "a.go", Line: 1}},
+	})
+	if err == nil {
+		t.Fatal("expected error for empty fingerprint")
+	}
+	if !strings.Contains(err.Error(), "fingerprint") {
+		t.Errorf("error %q does not mention fingerprint", err)
+	}
+}
+
+func TestDecideDryRunDoesNotWrite(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	decs, err := st.Decide(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h", Findings: []model.Finding{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 1 || decs[0].Action != ActionPost {
+		t.Fatalf("dry-run decide = %v, want post", actionsOf(decs))
+	}
+	_, ok, err := st.AlreadyPublished(ctx(), "p", 1, a.Fingerprint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Fatal("Decide (dry-run) wrote a claimed row")
+	}
+}
+
+func TestDecideDismissedSkipsEvenIfPresent(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(a, "p", 1, "h1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ConfirmDismissed(ctx(), "p", 1, a.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	decs, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: []model.Finding{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 1 || decs[0].Action != ActionSkip {
+		t.Fatalf("dismissed present finding got %v, want skip", actionsOf(decs))
+	}
+}
+
+func TestDecideResolvedThenReturnedUpdates(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(a, "p", 1, "h1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ConfirmResolved(ctx(), "p", 1, a.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	decs, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: []model.Finding{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 1 || decs[0].Action != ActionUpdate {
+		t.Fatalf("regression of resolved finding got %v, want update (reopen)", actionsOf(decs))
+	}
+}
+
+func actionsOf(decs []Decision) []Action {
+	out := make([]Action, len(decs))
+	for i, d := range decs {
+		out[i] = d.Action
+	}
+	return out
+}
