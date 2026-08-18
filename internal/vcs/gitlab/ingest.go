@@ -3,6 +3,7 @@ package gitlab
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -25,7 +26,8 @@ type mrDiff struct {
 }
 
 type mrChanges struct {
-	Changes []*mrDiff `json:"changes"`
+	Changes  []*mrDiff `json:"changes"`
+	Overflow bool      `json:"overflow"`
 }
 
 // FetchMergeRequest loads one merge request and its file diffs into a ChangeSet.
@@ -93,8 +95,32 @@ func (c *Client) InstanceVersion(ctx context.Context) (string, string, error) {
 // JSON array would be discarded. Completeness stays that of the non-paginated
 // /changes endpoint.
 func (c *Client) mergeRequestChanges(ctx context.Context, project string, iid int) ([]*mrDiff, error) {
+	payload, err := c.getMergeRequestChanges(ctx, project, iid, false)
+	if err != nil {
+		return nil, err
+	}
+	if !payload.Overflow {
+		return payload.Changes, nil
+	}
+	slog.Info("gitlab truncated the merge request diff; retrying with access_raw_diffs=true to bypass ordinary diff size limits",
+		"project", project, "iid", iid)
+	payload, err = c.getMergeRequestChanges(ctx, project, iid, true)
+	if err != nil {
+		return nil, err
+	}
+	if payload.Overflow {
+		return nil, fmt.Errorf("merge request %s!%d: GitLab truncated the merge request diff; a partial diff cannot be reviewed safely", project, iid)
+	}
+	return payload.Changes, nil
+}
+
+func (c *Client) getMergeRequestChanges(ctx context.Context, project string, iid int, accessRawDiffs bool) (*mrChanges, error) {
 	path := fmt.Sprintf("projects/%s/merge_requests/%d/changes", gogitlab.PathEscape(project), iid)
-	req, err := c.raw.NewRequest(http.MethodGet, path, nil, []gogitlab.RequestOptionFunc{gogitlab.WithContext(ctx)})
+	var opt any
+	if accessRawDiffs {
+		opt = &gogitlab.GetMergeRequestChangesOptions{AccessRawDiffs: gogitlab.Ptr(true)}
+	}
+	req, err := c.raw.NewRequest(http.MethodGet, path, opt, []gogitlab.RequestOptionFunc{gogitlab.WithContext(ctx)})
 	if err != nil {
 		return nil, wrapGitLabError("new merge request changes request", err, c.token)
 	}
@@ -102,7 +128,7 @@ func (c *Client) mergeRequestChanges(ctx context.Context, project string, iid in
 	if _, err := c.raw.Do(req, &payload); err != nil {
 		return nil, wrapGitLabError("get merge request changes", err, c.token)
 	}
-	return payload.Changes, nil
+	return &payload, nil
 }
 
 func fileFromDiff(d *mrDiff) (model.FileChange, error) {
@@ -147,16 +173,9 @@ func isBinaryChange(d *mrDiff) bool {
 	if d.Binary {
 		return true
 	}
-	if strings.HasPrefix(strings.TrimSpace(d.Diff), "Binary files ") {
-		return true
-	}
-	// The changes API often omits an explicit binary flag and returns an empty
-	// diff for binary files. Rename-only changes are also empty-diff; those
-	// keep Hunks empty without being marked binary.
-	if strings.TrimSpace(d.Diff) == "" && (d.OldPath != "" || d.NewPath != "") && !d.RenamedFile {
-		return true
-	}
-	return false
+	// GitLab's documented change object has no reliable binary field, so the
+	// diff body prefix is inspected when the API encodes a binary file that way.
+	return strings.HasPrefix(strings.TrimSpace(d.Diff), "Binary files ")
 }
 
 func displayPath(fc model.FileChange) string {

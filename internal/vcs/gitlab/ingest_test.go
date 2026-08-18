@@ -153,37 +153,260 @@ func TestFetchMergeRequest(t *testing.T) {
 	}
 }
 
-func TestFetchMergeRequestEmptyDiffWithoutBinaryFlag(t *testing.T) {
-	changes := mustJSON(t, testdata(t, "mr_changes.json"))
-	changes["changes"] = []any{
+func TestFetchMergeRequestEmptyTextDiffIsNotBinary(t *testing.T) {
+	cases := []struct {
+		name string
+		file map[string]any
+		path string
+		kind model.ChangeKind
+	}{
+		{
+			name: "empty new file",
+			file: map[string]any{
+				"old_path":     "empty.txt",
+				"new_path":     "empty.txt",
+				"new_file":     true,
+				"renamed_file": false,
+				"deleted_file": false,
+				"diff":         "",
+			},
+			path: "empty.txt",
+			kind: model.ChangeAdded,
+		},
+		{
+			name: "mode-only chmod",
+			file: map[string]any{
+				"old_path":     "script.sh",
+				"new_path":     "script.sh",
+				"new_file":     false,
+				"renamed_file": false,
+				"deleted_file": false,
+				"diff":         "",
+			},
+			path: "script.sh",
+			kind: model.ChangeModified,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := mrTestServer(t, testdata(t, "mr.json"), changesBody(t, false, []any{tc.file}))
+			t.Cleanup(srv.Close)
+
+			c := newTestClient(t, srv)
+			cs, err := c.FetchMergeRequest(context.Background(), testProject, 7)
+			fatalErr(t, "FetchMergeRequest", err)
+			f, ok := cs.FileByNewPath(tc.path)
+			if !ok {
+				t.Fatalf("missing %s", tc.path)
+			}
+			if f.Kind != tc.kind {
+				t.Errorf("Kind = %q, want %q", f.Kind, tc.kind)
+			}
+			if f.Binary {
+				t.Error("Binary = true, want false for an empty text diff")
+			}
+			if len(f.Hunks) != 0 {
+				t.Errorf("hunks = %d, want 0", len(f.Hunks))
+			}
+		})
+	}
+}
+
+func TestFetchMergeRequestBinaryFromDiffPrefix(t *testing.T) {
+	srv := mrTestServer(t, testdata(t, "mr.json"), changesBody(t, false, []any{
 		map[string]any{
-			"old_path":     "blob.bin",
-			"new_path":     "blob.bin",
+			"old_path":     "assets/logo.png",
+			"new_path":     "assets/logo.png",
 			"new_file":     false,
 			"renamed_file": false,
 			"deleted_file": false,
-			"diff":         "",
+			"diff":         "Binary files a/assets/logo.png and b/assets/logo.png differ\n",
 		},
-	}
-	body, err := json.Marshal(changes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := mrTestServer(t, testdata(t, "mr.json"), body)
+	}))
 	t.Cleanup(srv.Close)
 
 	c := newTestClient(t, srv)
 	cs, err := c.FetchMergeRequest(context.Background(), testProject, 7)
 	fatalErr(t, "FetchMergeRequest", err)
-	f, ok := cs.FileByNewPath("blob.bin")
+	f, ok := cs.FileByNewPath("assets/logo.png")
 	if !ok {
-		t.Fatal("missing blob.bin")
+		t.Fatal("missing assets/logo.png")
 	}
 	if !f.Binary {
-		t.Error("empty diff with a real path must be treated as binary")
+		t.Error("Binary = false, want true from Binary files prefix")
 	}
 	if len(f.Hunks) != 0 {
 		t.Errorf("hunks = %d, want 0", len(f.Hunks))
+	}
+}
+
+func TestFetchMergeRequestOverflowRetriesWithAccessRawDiffs(t *testing.T) {
+	truncated := changesBody(t, true, []any{
+		map[string]any{
+			"old_path":     "hello.go",
+			"new_path":     "hello.go",
+			"new_file":     false,
+			"renamed_file": false,
+			"deleted_file": false,
+			"diff":         "@@ -1,1 +1,1 @@\n-old\n+new\n",
+		},
+	})
+	full := changesBody(t, false, nil)
+
+	var first, retry int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.EscapedPath()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(path, "/merge_requests/7/changes"):
+			if r.URL.Query().Get("access_raw_diffs") == "true" {
+				retry++
+				_, _ = w.Write(full)
+				return
+			}
+			first++
+			_, _ = w.Write(truncated)
+		case strings.Contains(path, "/merge_requests/7"):
+			_, _ = w.Write(testdata(t, "mr.json"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	c := newTestClient(t, srv)
+	cs, err := c.FetchMergeRequest(context.Background(), testProject, 7)
+	fatalErr(t, "FetchMergeRequest", err)
+	if first != 1 {
+		t.Errorf("first changes requests = %d, want 1", first)
+	}
+	if retry != 1 {
+		t.Errorf("access_raw_diffs retries = %d, want 1", retry)
+	}
+	if _, ok := cs.FileByNewPath("hello.go"); !ok {
+		t.Fatal("retry result missing hello.go")
+	}
+	if _, ok := cs.FileByNewPath("src/app.cpp"); !ok {
+		t.Fatal("retry must use the full overflow=false payload, not the truncated first response")
+	}
+}
+
+func TestFetchMergeRequestOverflowRetryStillTruncated(t *testing.T) {
+	truncated := changesBody(t, true, []any{
+		map[string]any{
+			"old_path":     "hello.go",
+			"new_path":     "hello.go",
+			"new_file":     false,
+			"renamed_file": false,
+			"deleted_file": false,
+			"diff":         "@@ -1,1 +1,1 @@\n-old\n+new\n",
+		},
+	})
+
+	var changesHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.EscapedPath()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(path, "/merge_requests/7/changes"):
+			changesHits++
+			_, _ = w.Write(truncated)
+		case strings.Contains(path, "/merge_requests/7"):
+			_, _ = w.Write(testdata(t, "mr.json"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	c := newTestClient(t, srv)
+	cs, err := c.FetchMergeRequest(context.Background(), testProject, 7)
+	if cs != nil {
+		t.Error("ChangeSet must be nil when GitLab truncates the diff")
+	}
+	assertNoToken(t, err)
+	if changesHits != 2 {
+		t.Errorf("changes requests = %d, want 2 (initial + access_raw_diffs retry)", changesHits)
+	}
+	msg := err.Error()
+	for _, want := range []string{testProject + "!7", "truncated", "partial"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error missing %q", want)
+		}
+	}
+}
+
+func TestFetchMergeRequestNotFound(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"message":"404 Merge Request Not Found"}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	c := newTestClient(t, srv)
+	cs, err := c.FetchMergeRequest(context.Background(), testProject, 7)
+	if cs != nil {
+		t.Error("ChangeSet must be nil on 404")
+	}
+	assertNoToken(t, err)
+}
+
+func TestFetchMergeRequestMalformedChangesJSON(t *testing.T) {
+	srv := mrTestServer(t, testdata(t, "mr.json"), []byte(`{"changes":`))
+	t.Cleanup(srv.Close)
+
+	c := newTestClient(t, srv)
+	cs, err := c.FetchMergeRequest(context.Background(), testProject, 7)
+	if cs != nil {
+		t.Error("ChangeSet must be nil on malformed changes JSON")
+	}
+	assertNoToken(t, err)
+}
+
+func TestFetchMergeRequestEmptyChanges(t *testing.T) {
+	srv := mrTestServer(t, testdata(t, "mr.json"), changesBody(t, false, []any{}))
+	t.Cleanup(srv.Close)
+
+	c := newTestClient(t, srv)
+	cs, err := c.FetchMergeRequest(context.Background(), testProject, 7)
+	fatalErr(t, "FetchMergeRequest", err)
+	if len(cs.Files) != 0 {
+		t.Errorf("files = %d, want 0", len(cs.Files))
+	}
+}
+
+func TestFetchMergeRequestSubgroupProjectPathEscape(t *testing.T) {
+	const project = "group/subgroup/project"
+	var mrPath, changesPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.EscapedPath()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(path, "/merge_requests/7/changes"):
+			changesPath = path
+			_, _ = w.Write(testdata(t, "mr_changes.json"))
+		case strings.Contains(path, "/merge_requests/7"):
+			mrPath = path
+			_, _ = w.Write(testdata(t, "mr.json"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	c := newTestClient(t, srv)
+	cs, err := c.FetchMergeRequest(context.Background(), project, 7)
+	fatalErr(t, "FetchMergeRequest", err)
+	if cs.ProjectPath != project {
+		t.Errorf("ProjectPath = %q, want %q", cs.ProjectPath, project)
+	}
+	wantMR := "/api/v4/projects/group%2Fsubgroup%2Fproject/merge_requests/7"
+	wantChanges := "/api/v4/projects/group%2Fsubgroup%2Fproject/merge_requests/7/changes"
+	if mrPath != wantMR {
+		t.Errorf("MR path = %q, want %q", mrPath, wantMR)
+	}
+	if changesPath != wantChanges {
+		t.Errorf("changes path = %q, want %q", changesPath, wantChanges)
 	}
 }
 
@@ -227,16 +450,30 @@ func TestFetchMergeRequestEmptyHeadSHA(t *testing.T) {
 	assertNoToken(t, err)
 }
 
-func TestFetchMergeRequestUnauthorizedRedactsToken(t *testing.T) {
+func TestFetchMergeRequestUnauthorizedBodyDoesNotLeakToken(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = io.WriteString(w, `{"message":"401 Unauthorized"}`)
+		_, _ = io.WriteString(w, `{"message":"invalid token `+testToken+`"}`)
 	}))
 	t.Cleanup(srv.Close)
 
 	c := newTestClient(t, srv)
 	_, err := c.FetchMergeRequest(context.Background(), testProject, 7)
 	assertNoToken(t, err)
+}
+
+func changesBody(t *testing.T, overflow bool, files []any) []byte {
+	t.Helper()
+	payload := mustJSON(t, testdata(t, "mr_changes.json"))
+	payload["overflow"] = overflow
+	if files != nil {
+		payload["changes"] = files
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
 }
 
 func fileByOldPath(cs *model.ChangeSet, path string) (*model.FileChange, bool) {

@@ -105,18 +105,6 @@ func TestInstanceVersion(t *testing.T) {
 	}
 }
 
-func TestInstanceVersionUnauthorizedRedactsToken(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = io.WriteString(w, `{"message":"401 Unauthorized"}`)
-	}))
-	t.Cleanup(srv.Close)
-
-	c := newTestClient(t, srv)
-	_, _, err := c.InstanceVersion(context.Background())
-	assertNoToken(t, err)
-}
-
 func TestInstanceVersionUnauthorizedBodyDoesNotLeakToken(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
