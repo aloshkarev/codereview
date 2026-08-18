@@ -39,3 +39,10 @@ fn main() {
 }
 
 // File-scope comment: no enclosing definition.
+
+enum Color {
+    Red,
+    Blue,
+}
+
+type Alias = i32;

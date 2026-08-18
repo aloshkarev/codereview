@@ -39,3 +39,9 @@ func formatPoint(p Point) string {
 }
 
 // fileScopeSentinel is a comment-only region at package scope.
+
+type Speaker interface {
+	Speak()
+}
+
+type Alias = int

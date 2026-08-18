@@ -1,6 +1,6 @@
 /* sample.c — tree-sitter fixture for C symbol extraction.
  * Constructs: two functions, a struct, a #define macro, a static global,
- * and a function that calls the other.
+ * a function that calls the other, and a named enum.
  */
 
 #ifndef SAMPLE_C_H
@@ -38,5 +38,10 @@ int main(void)
 	}
 	return 0;
 }
+
+enum Color {
+	RED,
+	GREEN
+};
 
 #endif /* SAMPLE_C_H */

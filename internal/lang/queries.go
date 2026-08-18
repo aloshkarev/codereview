@@ -24,6 +24,10 @@ const queryC = `
 (declaration
   declarator: (init_declarator
     declarator: (identifier) @name)) @def
+
+(enum_specifier
+  name: (type_identifier) @name
+  body: (enumerator_list)) @def
 `
 
 const queryCPP = `
@@ -56,6 +60,10 @@ const queryCPP = `
 (field_declaration
   declarator: (function_declarator
     declarator: (field_identifier) @name)) @def
+
+(enum_specifier
+  name: (type_identifier) @name
+  body: (enumerator_list)) @def
 `
 
 const queryRust = `
@@ -70,6 +78,12 @@ const queryRust = `
 
 (function_signature_item
   name: (identifier) @name) @def
+
+(enum_item
+  name: (type_identifier) @name) @def
+
+(type_item
+  name: (type_identifier) @name) @def
 `
 
 const queryGo = `
@@ -90,6 +104,9 @@ const queryGo = `
   name: (field_identifier) @name) @def
 
 (type_spec
+  name: (type_identifier) @name) @def
+
+(type_alias
   name: (type_identifier) @name) @def
 `
 

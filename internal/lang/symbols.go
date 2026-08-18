@@ -13,68 +13,52 @@ func (p *Parser) Definitions(lang model.Language, path string, src []byte) ([]Sy
 	if !p.Supported(lang) {
 		return nil, unsupported(lang)
 	}
-	tree, st, parser, err := p.parse(lang, src)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		tree.Close()
-		p.release(st, parser)
-	}()
-	return extractDefs(st, tree, lang, path, src)
+	var out []Symbol
+	err := p.withTree(lang, src, func(tree *ts.Tree, st *langState) error {
+		out = extractDefs(st, tree, lang, path, src)
+		return nil
+	})
+	return out, err
 }
 
 func (p *Parser) EnclosingDefinition(lang model.Language, path string, src []byte, line int) (Symbol, bool, error) {
 	if !p.Supported(lang) {
 		return Symbol{}, false, unsupported(lang)
 	}
-	tree, st, parser, err := p.parse(lang, src)
-	if err != nil {
-		return Symbol{}, false, err
-	}
-	defer func() {
-		tree.Close()
-		p.release(st, parser)
-	}()
-	syms, err := extractDefs(st, tree, lang, path, src)
-	if err != nil {
-		return Symbol{}, false, err
-	}
 	var best Symbol
 	found := false
-	for _, s := range syms {
-		if line < s.StartLine || line > s.EndLine {
-			continue
+	err := p.withTree(lang, src, func(tree *ts.Tree, st *langState) error {
+		for _, s := range extractDefs(st, tree, lang, path, src) {
+			if line < s.StartLine || line > s.EndLine {
+				continue
+			}
+			if !found || inner(s, best) {
+				best = s
+				found = true
+			}
 		}
-		if !found || inner(s, best) {
-			best = s
-			found = true
-		}
-	}
-	return best, found, nil
+		return nil
+	})
+	return best, found, err
 }
 
 func (p *Parser) ReferencedIdentifiers(lang model.Language, src []byte, startLine, endLine int) ([]string, error) {
 	if !p.Supported(lang) {
 		return nil, unsupported(lang)
 	}
-	tree, st, parser, err := p.parse(lang, src)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		tree.Close()
-		p.release(st, parser)
-	}()
-	kw := keywordSet(lang)
-	found := make(map[string]struct{})
-	collectIdents(tree.RootNode(), src, startLine, endLine, kw, found)
-	out := make([]string, 0, len(found))
-	for name := range found {
-		out = append(out, name)
-	}
-	slices.Sort(out)
-	return out, nil
+	var out []string
+	err := p.withTree(lang, src, func(tree *ts.Tree, st *langState) error {
+		kw := keywordSet(lang)
+		found := make(map[string]struct{})
+		collectIdents(tree.RootNode(), src, startLine, endLine, kw, found)
+		out = make([]string, 0, len(found))
+		for name := range found {
+			out = append(out, name)
+		}
+		slices.Sort(out)
+		return nil
+	})
+	return out, err
 }
 
 func inner(a, b Symbol) bool {
@@ -89,7 +73,7 @@ func inner(a, b Symbol) bool {
 	return a.EndLine < b.EndLine
 }
 
-func extractDefs(st *langState, tree *ts.Tree, lang model.Language, path string, src []byte) ([]Symbol, error) {
+func extractDefs(st *langState, tree *ts.Tree, lang model.Language, path string, src []byte) []Symbol {
 	cursor := ts.NewQueryCursor()
 	defer cursor.Close()
 	matches := cursor.Matches(st.query, tree.RootNode(), src)
@@ -163,7 +147,7 @@ func extractDefs(st *langState, tree *ts.Tree, lang model.Language, path string,
 		}
 		return strings.Compare(a.Name, b.Name)
 	})
-	return out, nil
+	return out
 }
 
 func definitionSpan(def ts.Node) ts.Node {
@@ -212,7 +196,7 @@ func classify(def *ts.Node, lang model.Language) SymbolKind {
 			return SymbolMethod
 		}
 		return SymbolFunction
-	case "class_definition", "class_specifier", "struct_specifier", "struct_item", "trait_item", "enum_item", "enum_specifier", "type_spec":
+	case "class_definition", "class_specifier", "struct_specifier", "struct_item", "trait_item", "enum_item", "enum_specifier", "type_spec", "type_item", "type_alias":
 		return SymbolType
 	case "field_declaration":
 		if functionDeclarator(def) {
@@ -245,7 +229,15 @@ func memberFunctionDeclarator(def *ts.Node) bool {
 		return false
 	}
 	switch inner.Kind() {
-	case "field_identifier", "qualified_identifier":
+	case "field_identifier":
+		return true
+	case "qualified_identifier":
+		// C++ syntax cannot tell a namespace qualifier (int ns::free_fn())
+		// from a class qualifier (int Class::method()). Both are a
+		// qualified_identifier; semantic analysis would be required to
+		// distinguish them. Treat every such declarator as a method and
+		// keep the qualifier in Receiver so a consumer can see which
+		// name was written either way.
 		return true
 	default:
 		return false

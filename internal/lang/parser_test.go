@@ -8,6 +8,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	ts "github.com/tree-sitter/go-tree-sitter"
 
 	"gitlab.local/tools/codereview/internal/model"
 )
@@ -57,6 +60,7 @@ func TestDefinitionsC(t *testing.T) {
 		{Name: "add", Kind: SymbolFunction, StartLine: 18, EndLine: 21, SigPrefix: "int add(int a, int b)"},
 		{Name: "sum_points", Kind: SymbolFunction, StartLine: 23, EndLine: 27, SigPrefix: "int sum_points(struct Point p)"},
 		{Name: "main", Kind: SymbolFunction, StartLine: 29, EndLine: 40, SigPrefix: "int main(void)"},
+		{Name: "Color", Kind: SymbolType, StartLine: 42, EndLine: 45, SigPrefix: "enum Color {"},
 	}
 	assertSymbols(t, "c/sample.c", got, want)
 }
@@ -82,6 +86,8 @@ func TestDefinitionsCPP(t *testing.T) {
 		{Name: "side", Kind: SymbolField, StartLine: 47, EndLine: 47, SigPrefix: "int side;"},
 		{Name: "volume", Kind: SymbolMethod, StartLine: 50, EndLine: 52, Receiver: "Box", SigPrefix: "int Box::volume() {"},
 		{Name: "perimeter", Kind: SymbolMethod, StartLine: 54, EndLine: 56, Receiver: "geom::Rect", SigPrefix: "int geom::Rect::perimeter() const {"},
+		{Name: "Color", Kind: SymbolType, StartLine: 58, EndLine: 61, SigPrefix: "enum Color {"},
+		{Name: "free_fn", Kind: SymbolMethod, StartLine: 63, EndLine: 65, Receiver: "util", SigPrefix: "int util::free_fn() {"},
 	}
 	assertSymbols(t, "cpp/sample.cpp", got, want)
 }
@@ -101,6 +107,8 @@ func TestDefinitionsRust(t *testing.T) {
 		{Name: "add_one", Kind: SymbolMethod, StartLine: 27, EndLine: 27, SigPrefix: "fn add_one(&self) -> i32;"},
 		{Name: "total", Kind: SymbolFunction, StartLine: 30, EndLine: 33, SigPrefix: "fn total(c: &Counter) -> i32 {"},
 		{Name: "main", Kind: SymbolFunction, StartLine: 35, EndLine: 39, SigPrefix: "fn main() {"},
+		{Name: "Color", Kind: SymbolType, StartLine: 43, EndLine: 46, SigPrefix: "enum Color {"},
+		{Name: "Alias", Kind: SymbolType, StartLine: 48, EndLine: 48, SigPrefix: "type Alias = i32;"},
 	}
 	assertSymbols(t, "rust/sample.rs", got, want)
 }
@@ -118,6 +126,8 @@ func TestDefinitionsGo(t *testing.T) {
 		{Name: "add", Kind: SymbolFunction, StartLine: 23, EndLine: 26, SigPrefix: "func add(a, b int) int {"},
 		{Name: "Combine", Kind: SymbolFunction, StartLine: 28, EndLine: 31, SigPrefix: "func Combine(p Point) int {"},
 		{Name: "formatPoint", Kind: SymbolFunction, StartLine: 33, EndLine: 39, SigPrefix: "func formatPoint(p Point) string {"},
+		{Name: "Speaker", Kind: SymbolType, StartLine: 43, EndLine: 45, SigPrefix: "type Speaker interface {"},
+		{Name: "Alias", Kind: SymbolType, StartLine: 47, EndLine: 47, SigPrefix: "type Alias = int"},
 	}
 	assertSymbols(t, "go/sample.go", got, want)
 }
@@ -228,6 +238,53 @@ func TestCloseIsIdempotent(t *testing.T) {
 	p := NewParser()
 	p.Close()
 	p.Close()
+}
+
+func TestDefinitionsEmptyFile(t *testing.T) {
+	p := newTestParser(t)
+	got, err := p.Definitions(model.LangGo, "empty.go", nil)
+	if err != nil {
+		t.Fatalf("Definitions(empty): %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("got %d symbols, want none: %s", len(got), formatSymbols(got))
+	}
+}
+
+func TestDefinitionsCommentOnlyFile(t *testing.T) {
+	p := newTestParser(t)
+	src := []byte("// only a comment\n")
+	got, err := p.Definitions(model.LangGo, "comment.go", src)
+	if err != nil {
+		t.Fatalf("Definitions(comment-only): %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("got %d symbols, want none: %s", len(got), formatSymbols(got))
+	}
+}
+
+func TestCloseReturnsPromptlyAfterWithTreePanic(t *testing.T) {
+	p := NewParser()
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("expected injected panic")
+			}
+		}()
+		_ = p.withTree(model.LangGo, []byte("package p\nfunc F() {}\n"), func(*ts.Tree, *langState) error {
+			panic("injected")
+		})
+	}()
+	done := make(chan struct{})
+	go func() {
+		p.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Parser.Close hung after recovered panic; parser was not released")
+	}
 }
 
 func TestDefinitionsAfterClose(t *testing.T) {

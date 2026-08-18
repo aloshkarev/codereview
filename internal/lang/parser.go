@@ -187,10 +187,35 @@ func (p *Parser) parse(lang model.Language, src []byte) (*ts.Tree, *langState, *
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	// owned stays false until the caller takes the parser. The defer
+	// therefore releases on a panic from Parse and on the nil-tree path,
+	// and does not double-release after a successful return.
+	owned := false
+	defer func() {
+		if !owned {
+			p.release(st, parser)
+		}
+	}()
 	tree := parser.Parse(src, nil)
 	if tree == nil {
-		p.release(st, parser)
 		return nil, nil, nil, fmt.Errorf("parse %s: tree-sitter returned nil tree", lang)
 	}
+	owned = true
 	return tree, st, parser, nil
+}
+
+// withTree parses src and runs fn against the tree. The parser is released
+// on every exit from fn, including a panic.
+func (p *Parser) withTree(lang model.Language, src []byte, fn func(*ts.Tree, *langState) error) error {
+	tree, st, parser, err := p.parse(lang, src)
+	if err != nil {
+		return err
+	}
+	// Order is load-bearing: register the parser release first and the
+	// tree close second so LIFO closes the tree before its parser is
+	// returned to the free-list. Reordering these two lines would return
+	// a parser while a tree derived from it is still alive.
+	defer p.release(st, parser)
+	defer tree.Close()
+	return fn(tree, st)
 }

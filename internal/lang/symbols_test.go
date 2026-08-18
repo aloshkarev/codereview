@@ -218,6 +218,118 @@ func TestReferencedIdentifiersSkipsCommentsAndStrings(t *testing.T) {
 	}
 }
 
+func TestReferencedIdentifiersSkipsCommentsAndStringsPython(t *testing.T) {
+	p := newTestParser(t)
+	src := []byte("def f():\n    # hiddenIdent\n    x = \"stringIdent\"\n    use(realIdent)\n")
+	got, err := p.ReferencedIdentifiers(model.LangPython, src, 1, 4)
+	if err != nil {
+		t.Fatalf("ReferencedIdentifiers: %v", err)
+	}
+	if slices.Contains(got, "hiddenIdent") || slices.Contains(got, "stringIdent") {
+		t.Errorf("comment or string identifier leaked: %v", got)
+	}
+	if !slices.Contains(got, "use") || !slices.Contains(got, "realIdent") {
+		t.Errorf("missing call identifiers in %v", got)
+	}
+}
+
+func TestReferencedIdentifiersSkipsCommentsAndStringsCPP(t *testing.T) {
+	p := newTestParser(t)
+	src := []byte("int f() {\n  // hiddenIdent\n  auto s = \"stringIdent\";\n  use(realIdent);\n}\n")
+	got, err := p.ReferencedIdentifiers(model.LangCPP, src, 1, 5)
+	if err != nil {
+		t.Fatalf("ReferencedIdentifiers: %v", err)
+	}
+	if slices.Contains(got, "hiddenIdent") || slices.Contains(got, "stringIdent") {
+		t.Errorf("comment or string identifier leaked: %v", got)
+	}
+	if !slices.Contains(got, "use") || !slices.Contains(got, "realIdent") {
+		t.Errorf("missing call identifiers in %v", got)
+	}
+}
+
+func TestReferencedIdentifiersInvertedRangeIsEmpty(t *testing.T) {
+	p := newTestParser(t)
+	src := fixtureBytes(t, "go/sample.go")
+	got, err := p.ReferencedIdentifiers(model.LangGo, src, 30, 1)
+	if err != nil {
+		t.Fatalf("ReferencedIdentifiers: %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("inverted range (startLine > endLine) returned %v, want empty (empty intersection)", got)
+	}
+}
+
+func TestReferencedIdentifiersNegativeStartHasNoLowerBound(t *testing.T) {
+	p := newTestParser(t)
+	src := fixtureBytes(t, "go/sample.go")
+	got, err := p.ReferencedIdentifiers(model.LangGo, src, -5, 30)
+	if err != nil {
+		t.Fatalf("ReferencedIdentifiers: %v", err)
+	}
+	// Lines are 1-based; a negative start cannot match any node before line 1,
+	// so this is the same window as starting at line 1. The Combine call site
+	// on line 30 must still be visible.
+	for _, name := range []string{"add", "p", "Sum"} {
+		if !slices.Contains(got, name) {
+			t.Errorf("missing %q in %v", name, got)
+		}
+	}
+}
+
+func TestEnclosingDefinitionLineZeroAndPastEOF(t *testing.T) {
+	p := newTestParser(t)
+	src := fixtureBytes(t, "go/sample.go")
+	for _, line := range []int{0, 10000} {
+		sym, ok, err := p.EnclosingDefinition(model.LangGo, "go/sample.go", src, line)
+		if err != nil {
+			t.Fatalf("EnclosingDefinition(%d): %v", line, err)
+		}
+		if ok {
+			t.Errorf("line %d: got enclosing %s (%s), want none (not a 1-based line in the file)", line, sym.Name, sym.Kind)
+		}
+	}
+}
+
+func TestEnclosingDefinitionEmptyAndCommentOnly(t *testing.T) {
+	p := newTestParser(t)
+	cases := []struct {
+		name string
+		src  []byte
+		line int
+	}{
+		{"empty", nil, 1},
+		{"comment-only", []byte("// only a comment\n"), 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sym, ok, err := p.EnclosingDefinition(model.LangGo, "x.go", tc.src, tc.line)
+			if err != nil {
+				t.Fatalf("EnclosingDefinition: %v", err)
+			}
+			if ok {
+				t.Errorf("got enclosing %s (%s), want none", sym.Name, sym.Kind)
+			}
+		})
+	}
+}
+
+func TestCPPNamespaceQualifiedFreeFunctionIsMethod(t *testing.T) {
+	p := newTestParser(t)
+	src := []byte("int ns::free_fn() { return 0; }\n")
+	got, err := p.Definitions(model.LangCPP, "ns.cpp", src)
+	if err != nil {
+		t.Fatalf("Definitions: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d symbols, want 1: %s", len(got), formatSymbols(got))
+	}
+	s := got[0]
+	if s.Name != "free_fn" || s.Kind != SymbolMethod || s.Receiver != "ns" {
+		t.Errorf("got %s (%s) recv=%q, want free_fn (method) recv=%q", s.Name, s.Kind, s.Receiver, "ns")
+	}
+}
+
 func TestReferencedIdentifiersUnsupportedLanguage(t *testing.T) {
 	p := newTestParser(t)
 	_, err := p.ReferencedIdentifiers(model.LangOther, []byte("x"), 1, 1)

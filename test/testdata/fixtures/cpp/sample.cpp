@@ -1,8 +1,8 @@
 // sample.cpp — tree-sitter fixture for C++ symbol extraction.
 //
 // Constructs: a namespace, a class with two methods and a field,
-// a free function template, and a call chain. A line inside a method
-// body is enclosed by that method, not the class or namespace.
+// a free function template, a call chain, a named enum, and an
+// out-of-line namespace-qualified free function (same syntax as a method).
 
 namespace geom {
 
@@ -53,4 +53,13 @@ int Box::volume() {
 
 int geom::Rect::perimeter() const {
   return 2 * (width + height_);
+}
+
+enum Color {
+  Red,
+  Green
+};
+
+int util::free_fn() {
+  return 0;
 }
