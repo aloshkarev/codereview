@@ -139,8 +139,15 @@ func archCfg(t *testing.T) config.Config {
 
 func openBreakJSON() string {
 	return findingsBody(fmt.Sprintf(
-		`{"rule_id":"crev.architecture.api-break","title":"Open signature break","description":"Open now returns Handle; callers still treat the error as the only result.","severity":"major","confidence":0.9,"path":%q,"start_line":6,"end_line":6,"evidence":[{"path":%q,"start_line":5,"end_line":5,"snippet":%q},{"path":%q,"start_line":6,"end_line":6,"snippet":%q}],"suggestion":"update callers","cwe":""}`,
+		`{"rule_id":"crev.architecture.api-break","title":"Open signature break","description":"Open now returns (Handle, error); if err := api.Open() still unpacks a single error and would not compile.","severity":"major","confidence":0.9,"path":%q,"start_line":6,"end_line":6,"evidence":[{"path":%q,"start_line":5,"end_line":5,"snippet":%q},{"path":%q,"start_line":6,"end_line":6,"snippet":%q}],"suggestion":"update callers","cwe":""}`,
 		archCallerPath, archAPIPath, archOpenSig, archCallerPath, strings.TrimSpace(archCallerLine),
+	))
+}
+
+func archTwoSpanJSON(ruleID, title, desc string) string {
+	return findingsBody(fmt.Sprintf(
+		`{"rule_id":%q,"title":%q,"description":%q,"severity":"major","confidence":0.9,"path":%q,"start_line":6,"end_line":6,"evidence":[{"path":%q,"start_line":5,"end_line":5,"snippet":%q},{"path":%q,"start_line":6,"end_line":6,"snippet":%q}],"suggestion":"rewrite","cwe":""}`,
+		ruleID, title, desc, archCallerPath, archAPIPath, archOpenSig, archCallerPath, strings.TrimSpace(archCallerLine),
 	))
 }
 
@@ -424,8 +431,15 @@ func TestArchitectureBlastRadiusOmissionIsStated(t *testing.T) {
 	if len(fake.Requests) != 1 {
 		t.Fatalf("LLM calls = %d, want 1", len(fake.Requests))
 	}
-	if !strings.Contains(fake.Requests[0].User, "omitted") && !noteContains(st, "omitted") {
-		t.Errorf("omission not stated; user=\n%s\nnotes=%v", fake.Requests[0].User, st.Notes)
+	user := fake.Requests[0].User
+	if !strings.Contains(user, "C0") {
+		t.Errorf("prompt missing first caller C0; user=\n%s", user)
+	}
+	if strings.Contains(user, "func C3") || strings.Contains(user, "func C19") {
+		t.Errorf("prompt included omitted callers C3/C19; user=\n%s", user)
+	}
+	if !strings.Contains(user, "omitted") {
+		t.Errorf("omission not stated; user=\n%s\nnotes=%v", user, st.Notes)
 	}
 }
 
@@ -704,7 +718,7 @@ func TestVerifyRejectsFabricatedArchitectureCaller(t *testing.T) {
 		RuleID:      "crev.architecture.api-break",
 		Category:    "architecture",
 		Title:       "Open signature break",
-		Description: "Open changed.",
+		Description: "Open now returns (Handle, error); fmt.Println(\"ready\") is not a caller and would not compile against the new signature.",
 		Severity:    model.SeverityMajor,
 		Confidence:  0.9,
 		Origin:      model.OriginLLM,
@@ -809,4 +823,554 @@ func waitArch(t *testing.T, ok func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("timed out waiting for workers")
+}
+
+func TestArchitectureRejectsUnfalsifiableClaimProbeTable(t *testing.T) {
+	root := defaultArchRepo(t)
+	idx := archIndex(t, root)
+	cfg := archCfg(t)
+	cfg.Review.CriticEnabled = false
+	probes := []struct {
+		name string
+		body string
+	}{
+		{"canonical increases coupling", couplingJSON()},
+		{"canonical separation of concerns", archTwoSpanJSON(
+			"crev.architecture.separation-of-concerns",
+			"violates separation of concerns",
+			"API and cmd are too mixed.",
+		)},
+		{"canonical tight coupling", archTwoSpanJSON(
+			"crev.architecture.tight-coupling",
+			"introduces tight coupling",
+			"This introduces tight coupling across layers.",
+		)},
+		{"vacuous coupling dressed as api-break", archTwoSpanJSON(
+			"crev.architecture.api-break",
+			"increases coupling",
+			"this change increases coupling between the api package and its callers",
+		)},
+		{"coupling dressed as contract-drift", archTwoSpanJSON(
+			"crev.architecture.contract-drift",
+			"increases coupling",
+			"this change increases coupling between the api package and its callers",
+		)},
+		{"invented relationship on real spans", archTwoSpanJSON(
+			"crev.architecture.api-break",
+			"now tightly bound to a new layer",
+			"Open is now tightly bound to a new layer at the listed caller",
+		)},
+		{"layering claim dressed as api-break", archTwoSpanJSON(
+			"crev.architecture.api-break",
+			"layering violation",
+			"layer api may not import a new layer; no computed edge exists",
+		)},
+	}
+	for _, tc := range probes {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := llm.NewFake(map[string]string{"architecture": tc.body})
+			st := archState(root)
+			if err := runArchitecture(t, idx, nil, fake, archParser(t), cfg, st); err != nil {
+				t.Fatalf("architecture: %v", err)
+			}
+			if len(st.LLM) != 0 {
+				t.Fatalf("unfalsifiable claim survived architecture: %+v notes=%v", st.LLM, st.Notes)
+			}
+			if !noteContains(st, ReasonUnfalsifiableClaim) && !noteContains(st, ReasonLayerEdgeNotFound) {
+				t.Errorf("notes = %v, want %s", st.Notes, ReasonUnfalsifiableClaim)
+			}
+			v := NewVerify(VerifyOptions{
+				Client:   fake,
+				Registry: testRegistry(t),
+				Files:    OSFileReader{Root: root},
+				Review:   cfg.Review,
+				Index:    idx,
+				Log:      slog.New(slog.DiscardHandler),
+			})
+			st.LLM = nil
+			if err := v.Run(context.Background(), st); err != nil {
+				t.Fatalf("verify: %v", err)
+			}
+			if len(st.LLM) != 0 {
+				t.Fatalf("unfalsifiable claim survived verify: %+v", st.LLM)
+			}
+		})
+	}
+}
+
+func TestArchitectureCheckableClaimMayMentionCoupling(t *testing.T) {
+	root := defaultArchRepo(t)
+	idx := archIndex(t, root)
+	body := archTwoSpanJSON(
+		"crev.architecture.api-break",
+		"Open signature break",
+		"Open now returns (Handle, error); if err := api.Open() would not compile. This also increases coupling to Handle.",
+	)
+	fake := llm.NewFake(map[string]string{"architecture": body})
+	st := archState(root)
+	if err := runArchitecture(t, idx, nil, fake, archParser(t), archCfg(t), st); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(st.LLM) != 1 {
+		t.Fatalf("checkable claim dropped because it mentioned coupling: notes=%v", st.Notes)
+	}
+}
+
+func TestArchitectureMissingCallerUsesMachineToken(t *testing.T) {
+	root := defaultArchRepo(t)
+	idx := archIndex(t, root)
+	body := findingsBody(fmt.Sprintf(
+		`{"rule_id":"crev.architecture.api-break","title":"Open signature break","description":"Open now returns (Handle, error) and would not compile.","severity":"major","confidence":0.9,"path":%q,"start_line":5,"end_line":5,"evidence":[{"path":%q,"start_line":5,"end_line":5,"snippet":%q}],"suggestion":"update","cwe":""}`,
+		archAPIPath, archAPIPath, archOpenSig,
+	))
+	fake := llm.NewFake(map[string]string{"architecture": body})
+	st := archState(root)
+	if err := runArchitecture(t, idx, nil, fake, archParser(t), archCfg(t), st); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(st.LLM) != 0 {
+		t.Fatalf("one-span finding survived: %+v", st.LLM)
+	}
+	if !noteContains(st, ReasonMissingCallerSite) {
+		t.Errorf("notes = %v, want %s", st.Notes, ReasonMissingCallerSite)
+	}
+}
+
+func TestArchitectureLayerDoesNotMatchMiddlePathSegment(t *testing.T) {
+	root := writeArchRepo(t, map[string]string{
+		"internal/service/s.go": "package service\n\nimport \"github.com/googleapis/api/annotations\"\n\nfunc S() {}\n",
+	})
+	idx := archIndex(t, root)
+	cfg := archCfg(t)
+	cfg.Review.Architecture.Layers = []config.Layer{
+		{Name: "service", Paths: []string{"internal/service"}, MayDependOn: []string{"service"}},
+		{Name: "api", Paths: []string{"api"}, MayDependOn: []string{"api"}},
+	}
+	fake := llm.NewFake(map[string]string{"architecture": `{"findings":[]}`})
+	st := &State{
+		Change: &model.ChangeSet{
+			RepoRoot: root,
+			Files: []model.FileChange{{
+				NewPath:  "internal/service/s.go",
+				Language: model.LangGo,
+				Kind:     model.ChangeModified,
+				Hunks: []model.Hunk{{
+					NewStart: 3,
+					NewCount: 1,
+					Lines:    []model.Line{{Kind: model.LineAdded, NewLine: 3, Text: `import "github.com/googleapis/api/annotations"`}},
+				}},
+			}},
+		},
+		Plan: &Plan{},
+	}
+	if err := runArchitecture(t, idx, nil, fake, archParser(t), cfg, st); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(st.Analyzer) != 0 {
+		t.Fatalf("false layering finding: %+v", st.Analyzer)
+	}
+}
+
+func TestArchitectureIntraLayerImportIsAllowed(t *testing.T) {
+	root := writeArchRepo(t, map[string]string{
+		"internal/api/handler.go": "package api\n\nimport \"example.com/demo/internal/api/store\"\n\nfunc H() { store.Get() }\n",
+		"internal/api/store/s.go": "package store\n\nfunc Get() {}\n",
+	})
+	idx := archIndex(t, root)
+	cfg := archCfg(t)
+	cfg.Review.Architecture.Layers = []config.Layer{
+		{Name: "api", Paths: []string{"internal/api"}, MayDependOn: []string{}},
+	}
+	fake := llm.NewFake(map[string]string{"architecture": `{"findings":[]}`})
+	st := &State{
+		Change: &model.ChangeSet{
+			RepoRoot: root,
+			Files: []model.FileChange{{
+				NewPath:  "internal/api/handler.go",
+				Language: model.LangGo,
+				Kind:     model.ChangeModified,
+				Hunks: []model.Hunk{{
+					NewStart: 3,
+					NewCount: 1,
+					Lines:    []model.Line{{Kind: model.LineAdded, NewLine: 3, Text: `import "example.com/demo/internal/api/store"`}},
+				}},
+			}},
+		},
+		Plan: &Plan{},
+	}
+	if err := runArchitecture(t, idx, nil, fake, archParser(t), cfg, st); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(st.Analyzer) != 0 {
+		t.Fatalf("intra-layer import treated as violation: %+v", st.Analyzer)
+	}
+}
+
+func TestArchitectureRustCrateUseIsLayerViolation(t *testing.T) {
+	root := writeArchRepo(t, map[string]string{
+		"src/api/h.rs":  "pub fn h() {\n    use crate::db::Open;\n}\n",
+		"src/db/mod.rs": "pub fn Open() {}\n",
+	})
+	idx := archIndex(t, root)
+	cfg := archCfg(t)
+	cfg.Review.Architecture.Layers = []config.Layer{
+		{Name: "api", Paths: []string{"src/api"}, MayDependOn: []string{"api"}},
+		{Name: "db", Paths: []string{"src/db"}, MayDependOn: []string{"db"}},
+	}
+	fake := llm.NewFake(map[string]string{"architecture": `{"findings":[]}`})
+	st := &State{
+		Change: &model.ChangeSet{
+			RepoRoot: root,
+			Files: []model.FileChange{{
+				NewPath:  "src/api/h.rs",
+				Language: model.LangRust,
+				Kind:     model.ChangeModified,
+				Hunks: []model.Hunk{{
+					NewStart: 2,
+					NewCount: 1,
+					Lines:    []model.Line{{Kind: model.LineAdded, NewLine: 2, Text: "    use crate::db::Open;"}},
+				}},
+			}},
+		},
+		Plan: &Plan{},
+	}
+	if err := runArchitecture(t, idx, nil, fake, archParser(t), cfg, st); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(st.Analyzer) != 1 {
+		t.Fatalf("rust crate:: use missed; analyzer=%d notes=%v", len(st.Analyzer), st.Notes)
+	}
+	if st.Analyzer[0].RuleID != ruleLayerViolation {
+		t.Errorf("rule = %q", st.Analyzer[0].RuleID)
+	}
+}
+
+func TestArchitectureGoGroupedImportNoSpaceIsLayerViolation(t *testing.T) {
+	root := writeArchRepo(t, map[string]string{
+		"internal/api/h.go": "package api\n\nimport(\n\t\"example.com/demo/internal/db\"\n)\n\nfunc H() {}\n",
+		"internal/db/db.go": "package db\n",
+	})
+	idx := archIndex(t, root)
+	cfg := archCfg(t)
+	cfg.Review.Architecture.Layers = []config.Layer{
+		{Name: "api", Paths: []string{"internal/api"}, MayDependOn: []string{"api"}},
+		{Name: "db", Paths: []string{"internal/db"}, MayDependOn: []string{"db"}},
+	}
+	fake := llm.NewFake(map[string]string{"architecture": `{"findings":[]}`})
+	st := &State{
+		Change: &model.ChangeSet{
+			RepoRoot: root,
+			Files: []model.FileChange{{
+				NewPath:  "internal/api/h.go",
+				Language: model.LangGo,
+				Kind:     model.ChangeModified,
+				Hunks: []model.Hunk{{
+					NewStart: 3,
+					NewCount: 1,
+					Lines:    []model.Line{{Kind: model.LineAdded, NewLine: 3, Text: "import("}},
+				}},
+			}},
+		},
+		Plan: &Plan{},
+	}
+	if err := runArchitecture(t, idx, nil, fake, archParser(t), cfg, st); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(st.Analyzer) != 1 {
+		t.Fatalf("import( without space missed; analyzer=%d", len(st.Analyzer))
+	}
+}
+
+func TestArchitecturePythonMultiAndRelativeImports(t *testing.T) {
+	root := writeArchRepo(t, map[string]string{
+		"internal/service/api.py": "from ..db import Open\nimport os, sys\n",
+		"internal/db/__init__.py": "def Open():\n    pass\n",
+	})
+	idx := archIndex(t, root)
+	cfg := archCfg(t)
+	cfg.Review.Architecture.Layers = []config.Layer{
+		{Name: "service", Paths: []string{"internal/service"}, MayDependOn: []string{"service"}},
+		{Name: "db", Paths: []string{"internal/db"}, MayDependOn: []string{"db"}},
+	}
+	fake := llm.NewFake(map[string]string{"architecture": `{"findings":[]}`})
+	st := &State{
+		Change: &model.ChangeSet{
+			RepoRoot: root,
+			Files: []model.FileChange{{
+				NewPath:  "internal/service/api.py",
+				Language: model.LangPython,
+				Kind:     model.ChangeModified,
+				Hunks: []model.Hunk{{
+					NewStart: 1,
+					NewCount: 1,
+					Lines:    []model.Line{{Kind: model.LineAdded, NewLine: 1, Text: "from ..db import Open"}},
+				}},
+			}},
+		},
+		Plan: &Plan{},
+	}
+	if err := runArchitecture(t, idx, nil, fake, archParser(t), cfg, st); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(st.Analyzer) != 1 {
+		t.Fatalf("python relative import missed; analyzer=%d notes=%v", len(st.Analyzer), st.Notes)
+	}
+}
+
+func TestArchitectureCIncludeWithSpaceIsLayerViolation(t *testing.T) {
+	root := writeArchRepo(t, map[string]string{
+		"src/api/h.c": "# include \"../db/db.h\"\nvoid h(void) {}\n",
+		"src/db/db.h": "void db(void);\n",
+	})
+	idx := archIndex(t, root)
+	cfg := archCfg(t)
+	cfg.Review.Architecture.Layers = []config.Layer{
+		{Name: "api", Paths: []string{"src/api"}, MayDependOn: []string{"api"}},
+		{Name: "db", Paths: []string{"src/db"}, MayDependOn: []string{"db"}},
+	}
+	fake := llm.NewFake(map[string]string{"architecture": `{"findings":[]}`})
+	st := &State{
+		Change: &model.ChangeSet{
+			RepoRoot: root,
+			Files: []model.FileChange{{
+				NewPath:  "src/api/h.c",
+				Language: model.LangC,
+				Kind:     model.ChangeModified,
+				Hunks: []model.Hunk{{
+					NewStart: 1,
+					NewCount: 1,
+					Lines:    []model.Line{{Kind: model.LineAdded, NewLine: 1, Text: `# include "../db/db.h"`}},
+				}},
+			}},
+		},
+		Plan: &Plan{},
+	}
+	if err := runArchitecture(t, idx, nil, fake, archParser(t), cfg, st); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(st.Analyzer) != 1 {
+		t.Fatalf("# include with space missed; analyzer=%d", len(st.Analyzer))
+	}
+}
+
+func TestArchitectureRustPubUseIsLayerViolation(t *testing.T) {
+	root := writeArchRepo(t, map[string]string{
+		"src/api/h.rs":  "pub use crate::db::Open;\n",
+		"src/db/mod.rs": "pub fn Open() {}\n",
+	})
+	idx := archIndex(t, root)
+	cfg := archCfg(t)
+	cfg.Review.Architecture.Layers = []config.Layer{
+		{Name: "api", Paths: []string{"src/api"}, MayDependOn: []string{"api"}},
+		{Name: "db", Paths: []string{"src/db"}, MayDependOn: []string{"db"}},
+	}
+	fake := llm.NewFake(map[string]string{"architecture": `{"findings":[]}`})
+	st := &State{
+		Change: &model.ChangeSet{
+			RepoRoot: root,
+			Files: []model.FileChange{{
+				NewPath:  "src/api/h.rs",
+				Language: model.LangRust,
+				Kind:     model.ChangeModified,
+				Hunks: []model.Hunk{{
+					NewStart: 1,
+					NewCount: 1,
+					Lines:    []model.Line{{Kind: model.LineAdded, NewLine: 1, Text: "pub use crate::db::Open;"}},
+				}},
+			}},
+		},
+		Plan: &Plan{},
+	}
+	if err := runArchitecture(t, idx, nil, fake, archParser(t), cfg, st); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(st.Analyzer) != 1 {
+		t.Fatalf("pub use missed; analyzer=%d", len(st.Analyzer))
+	}
+}
+
+func TestVerifyNilIndexRefusesArchitectureCaller(t *testing.T) {
+	root := defaultArchRepo(t)
+	files := memFiles{
+		archAPIPath:    archAPIFile(),
+		archCallerPath: archCallerFile(),
+		archNoisePath:  archNoiseFile(),
+	}
+	f := model.Finding{
+		RuleID:      "crev.architecture.api-break",
+		Category:    "architecture",
+		Title:       "Open signature break",
+		Description: "Open now returns (Handle, error); if err := api.Open() would not compile.",
+		Severity:    model.SeverityMajor,
+		Confidence:  0.9,
+		Origin:      model.OriginLLM,
+		Path:        archNoisePath,
+		Line:        6,
+		EndLine:     6,
+		Evidence: []model.EvidenceSpan{
+			{Path: archAPIPath, StartLine: 5, EndLine: 5, Snippet: archOpenSig},
+			{Path: archNoisePath, StartLine: 6, EndLine: 6, Snippet: strings.TrimSpace(archNoiseLine)},
+		},
+		Fingerprint:      model.ComputeFingerprint("crev.architecture.api-break", archNoisePath, strings.TrimSpace(archNoiseLine)),
+		ContextFreshness: string(revctx.FreshnessFresh),
+	}
+	review := testVerifyReview()
+	review.CriticEnabled = false
+	st := &State{
+		Change: archChange(root),
+		LLM:    []model.Finding{f},
+		Plan:   &Plan{},
+		ReviewRun: &ReviewRun{Records: []PassRecord{{
+			Pass:    Pass{Ref: HunkRef{Path: archAPIPath, Language: model.LangGo}, Class: rules.ClassArchitecture, PackID: "architecture"},
+			Outcome: OutcomeOK,
+			Ran:     true,
+		}}},
+	}
+	if err := runVerify(t, VerifyOptions{Files: files, Review: review, Index: nil, Client: fakeCritic(upheldBody())}, st); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	if len(st.LLM) != 0 {
+		t.Fatalf("nil-index fabricated caller survived: %+v", st.LLM)
+	}
+	reasons := rejectionReasons(st, "crev.architecture.api-break")
+	if !hasReason(reasons, ReasonIndexUnavailable) {
+		t.Errorf("reasons = %v, want %s", reasons, ReasonIndexUnavailable)
+	}
+}
+
+func TestVerifyNilIndexStillGroundsHunkLocalFinding(t *testing.T) {
+	fake := fakeCritic(upheldBody())
+	f := wipeFinding("off-by-one", 5, wipeL5)
+	st := newVerifyState([]model.Finding{f}, nil)
+	review := testVerifyReview()
+	review.CriticEnabled = false
+	if err := runVerify(t, VerifyOptions{Client: fake, Files: wipeFiles(), Review: review, Index: nil}, st); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(st.LLM) != 1 {
+		t.Fatalf("hunk-local finding dropped without index: survivors=%d rejections=%v", len(st.LLM), st.VerifyRun.Rejections)
+	}
+}
+
+func TestArchitectureCriticReceivesChangedFileHunk(t *testing.T) {
+	root := defaultArchRepo(t)
+	idx := archIndex(t, root)
+	fake := llm.NewFake(map[string]string{
+		"architecture": openBreakJSON(),
+		"critic":       `{"verdict":"upheld","reason":"Open now returns (Handle, error) and if err := api.Open() still unpacks one value"}`,
+	})
+	st := archState(root)
+	cfg := archCfg(t)
+	cfg.Review.CriticEnabled = true
+	if err := runArchitecture(t, idx, nil, fake, archParser(t), cfg, st); err != nil {
+		t.Fatalf("architecture: %v", err)
+	}
+	if len(st.LLM) != 1 {
+		t.Fatalf("pre-verify findings = %d, want 1; notes=%v", len(st.LLM), st.Notes)
+	}
+	v := NewVerify(VerifyOptions{
+		Client:   fake,
+		Registry: testRegistry(t),
+		Files:    OSFileReader{Root: root},
+		Review:   cfg.Review,
+		Index:    idx,
+		Log:      slog.New(slog.DiscardHandler),
+	})
+	if err := v.Run(context.Background(), st); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	var criticUser string
+	for _, req := range fake.Requests {
+		if req.Role == "critic" {
+			criticUser = req.User
+			break
+		}
+	}
+	if criticUser == "" {
+		t.Fatal("critic was not called")
+	}
+	if !strings.Contains(criticUser, archOpenSig) {
+		t.Errorf("critic hunk missing changed signature; user=\n%s", criticUser)
+	}
+	if !strings.Contains(criticUser, "0005|") {
+		t.Errorf("critic hunk missing changed-file line numbers; user=\n%s", criticUser)
+	}
+}
+
+func TestArchitectureAppendsReviewRunRecords(t *testing.T) {
+	root := defaultArchRepo(t)
+	idx := archIndex(t, root)
+	fake := llm.NewFake(map[string]string{"architecture": openBreakJSON()})
+	st := archState(root)
+	st.ReviewRun = &ReviewRun{
+		Records: []PassRecord{{
+			Pass:    Pass{PackID: "correctness", Class: rules.ClassCorrectness},
+			Outcome: OutcomeOK,
+			Ran:     true,
+		}},
+		Usage: llm.Usage{PromptTokens: 11},
+	}
+	st.LLM = []model.Finding{{RuleID: "crev.correctness.off-by-one", Title: "prior review", Path: "pkg/f.go"}}
+	if err := runArchitecture(t, idx, nil, fake, archParser(t), archCfg(t), st); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if st.ReviewRun == nil || len(st.ReviewRun.Records) < 2 {
+		t.Fatalf("records = %v, want both stages", st.ReviewRun)
+	}
+	var sawReview, sawArch bool
+	for _, rec := range st.ReviewRun.Records {
+		if rec.Pass.PackID == "correctness" {
+			sawReview = true
+		}
+		if rec.Pass.PackID == "architecture" {
+			sawArch = true
+		}
+	}
+	if !sawReview || !sawArch {
+		t.Errorf("records missing a stage: %+v", st.ReviewRun.Records)
+	}
+	if st.ReviewRun.Usage.PromptTokens < 11 {
+		t.Errorf("review usage was replaced: %+v", st.ReviewRun.Usage)
+	}
+	var sawPrior bool
+	for _, f := range st.LLM {
+		if f.Title == "prior review" {
+			sawPrior = true
+		}
+	}
+	if !sawPrior {
+		t.Error("architecture replaced review findings")
+	}
+}
+
+func TestArchitectureSkipsCppAnonymousNamespace(t *testing.T) {
+	src := "namespace {\nint Hidden() { return 1; }\n}\nint Visible() { return 2; }\n"
+	root := writeArchRepo(t, map[string]string{
+		"src/lib.cpp": src,
+		"src/use.cpp": "int use() { return Hidden(); }\n",
+	})
+	idx := archIndex(t, root)
+	fake := llm.NewFake(map[string]string{"architecture": openBreakJSON()})
+	st := &State{
+		Change: &model.ChangeSet{
+			RepoRoot: root,
+			Files: []model.FileChange{{
+				NewPath:  "src/lib.cpp",
+				Language: model.LangCPP,
+				Kind:     model.ChangeModified,
+				Hunks: []model.Hunk{{
+					NewStart: 2,
+					NewCount: 1,
+					Lines:    []model.Line{{Kind: model.LineAdded, NewLine: 2, Text: "int Hidden() { return 1; }"}},
+				}},
+			}},
+		},
+		Plan: &Plan{},
+	}
+	if err := runArchitecture(t, idx, nil, fake, archParser(t), archCfg(t), st); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(fake.Requests) != 0 {
+		t.Fatalf("LLM calls = %d, want 0 for anonymous-namespace symbol", len(fake.Requests))
+	}
 }

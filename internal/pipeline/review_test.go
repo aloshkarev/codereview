@@ -1019,6 +1019,54 @@ func containsNote(st *State, want string) bool {
 	return false
 }
 
+func TestReviewRunAppendsPriorStageRecords(t *testing.T) {
+	body := findingsBody(
+		findingJSON("crev.correctness.off-by-one", "off-by-one", "major", 0.82, wipePath, 12, 12, wipeLine),
+	)
+	fake := llm.NewFake(map[string]string{"review": body})
+	review := testReview()
+	st := newReviewState(wipePath, wipeHunk(), []Pass{correctnessPass(wipePath)})
+	st.LLM = []model.Finding{{RuleID: "crev.architecture.api-break", Title: "prior architecture", Path: "cmd/app/main.go"}}
+	st.ReviewRun = &ReviewRun{
+		Records: []PassRecord{{
+			Pass:    Pass{PackID: "architecture", Class: rules.ClassArchitecture},
+			Outcome: OutcomeOK,
+			Ran:     true,
+		}},
+		Usage: llm.Usage{PromptTokens: 11},
+	}
+	if err := runReview(t, ReviewOptions{Client: fake, Review: review, MaxTokens: 2000}, st); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if st.ReviewRun == nil {
+		t.Fatal("ReviewRun is nil")
+	}
+	var sawArch, sawReview bool
+	for _, rec := range st.ReviewRun.Records {
+		if rec.Pass.PackID == "architecture" {
+			sawArch = true
+		}
+		if rec.Pass.PackID == "correctness" {
+			sawReview = true
+		}
+	}
+	if !sawArch || !sawReview {
+		t.Fatalf("records missing a stage: %+v", st.ReviewRun.Records)
+	}
+	if st.ReviewRun.Usage.PromptTokens < 11 {
+		t.Errorf("prior-stage usage was replaced: %+v", st.ReviewRun.Usage)
+	}
+	var sawPrior bool
+	for _, f := range st.LLM {
+		if f.Title == "prior architecture" {
+			sawPrior = true
+		}
+	}
+	if !sawPrior {
+		t.Error("review replaced architecture findings")
+	}
+}
+
 func pathsOf(fs []model.Finding) []string {
 	out := make([]string, len(fs))
 	for i, f := range fs {

@@ -50,6 +50,9 @@ type Pack struct {
 	Providers       []string
 	TokensEstimated int
 	Notes           []string
+	// Dropped is the number of items omitted before packing. Render adds
+	// this to ContextDropped so a caller cap is visible in the prompt.
+	Dropped int
 }
 
 // Provider supplies a context pack for one Request. Implementations must be

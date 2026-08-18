@@ -38,6 +38,9 @@ func TestArchitecturePackIsNotHunkLocal(t *testing.T) {
 			t.Errorf("system prompt must explicitly exclude %q", banned)
 		}
 	}
+	if !strings.Contains(prompt.System, "distinctive fragment") {
+		t.Error("system prompt must require quoting both evidence spans")
+	}
 	if !strings.Contains(prompt.System, "crev.architecture.api-break") {
 		t.Error("system prompt must allowlist crev.architecture.api-break")
 	}

@@ -104,6 +104,10 @@ type passResult struct {
 // failure or panic does not abort the others. There is no pass-level
 // retry: internal/llm already retries transport and schema errors.
 // Per-file and per-MR finding caps are applied by T16, not here.
+//
+// T20 must run Review before Architecture. LLM findings and ReviewRun
+// records are appended onto State so Architecture-then-Review cannot
+// wipe the architectural pass.
 func (r *Review) Run(ctx context.Context, st *State) error {
 	if r == nil {
 		return fmt.Errorf("pipeline: nil review")
@@ -168,8 +172,16 @@ func (r *Review) Run(ctx context.Context, st *State) error {
 		Notes:    notes,
 		Usage:    usage,
 	}
-	st.LLM = findings
-	st.ReviewRun = run
+	st.LLM = append(st.LLM, findings...)
+	if st.ReviewRun == nil {
+		st.ReviewRun = run
+	} else {
+		st.ReviewRun.Records = append(st.ReviewRun.Records, run.Records...)
+		st.ReviewRun.Dropped = append(st.ReviewRun.Dropped, run.Dropped...)
+		st.ReviewRun.Degraded = st.ReviewRun.Degraded || run.Degraded
+		st.ReviewRun.Notes = append(st.ReviewRun.Notes, run.Notes...)
+		addUsage(&st.ReviewRun.Usage, run.Usage)
+	}
 	st.Notes = append(st.Notes, notes...)
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("review: %w", err)
@@ -634,4 +646,18 @@ func capReason(s string) string {
 		return s
 	}
 	return s[:reasonCap] + "..."
+}
+
+func addUsage(dst *llm.Usage, src llm.Usage) {
+	if dst == nil {
+		return
+	}
+	dst.PromptTokens += src.PromptTokens
+	dst.CompletionTokens += src.CompletionTokens
+	dst.TotalTokens += src.TotalTokens
+	dst.Present = dst.Present || src.Present
+	dst.UnknownCalls += src.UnknownCalls
+	for i, n := range src.CompletionsByTier {
+		dst.CompletionsByTier[i] += n
+	}
 }

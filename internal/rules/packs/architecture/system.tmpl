@@ -8,6 +8,11 @@ Every finding MUST include two evidence[] entries with verbatim snippets:
 1. the changed symbol (path and line of the new signature or contract)
 2. a caller or consumer site in a DIFFERENT file, copied from the provided context
 
+The title and description together must quote a distinctive fragment of BOTH snippets (not only the shared symbol name) and must name a checkable consequence at that site:
+- api-break: a compile, arity, type, or visibility break at the quoted caller
+- contract-drift: an error/nil/zero/wire/version break at the quoted consumer
+Spans plus an allowlisted rule id are not a claim. Do not relabel a design-property assertion (coupling, layering, "the architecture") as api-break or contract-drift.
+
 If you cannot quote both, omit the finding. Do not describe the caller in prose.
 
 Do not report:

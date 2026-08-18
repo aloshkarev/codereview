@@ -304,6 +304,7 @@ func TestRenderGoldens(t *testing.T) {
 		{"correctness", model.LangGo, "review_correctness.txt"},
 		{"concurrency.go", model.LangGo, "review_concurrency_go.txt"},
 		{"security", model.LangPython, "review_security.txt"},
+		{"architecture", model.LangGo, "review_architecture.txt"},
 	}
 	for _, tc := range cases {
 		p, ok := reg.Pack(tc.id)

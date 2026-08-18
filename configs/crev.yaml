@@ -271,7 +271,8 @@ review:
   # as omitted in the prompt rather than flooding a small model.
   # omitted pass_timeout is 90s; explicit 0s is rejected.
   # layers: empty disables layering checks. may_depend_on must name declared
-  # layers; an unknown name is a validation error.
+  # layers; an unknown name is a validation error. Intra-layer imports are
+  # allowed by default; listing a layer in its own may_depend_on is optional.
   architecture:
     enabled: true
     max_depth: 2

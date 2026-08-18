@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"gitlab.local/tools/codereview/internal/config"
 	revctx "gitlab.local/tools/codereview/internal/context"
@@ -24,6 +25,10 @@ const (
 	ruleLayerViolation = "crev.architecture.layer-violation"
 )
 
+// Architecture is the merge-request architectural pass. T20 must run
+// Review, then Architecture, then Verify (with the same Index on both
+// Architecture and Verify). Records and LLM findings append onto State
+// so a reversed order cannot wipe the other stage.
 type Architecture struct {
 	idx      *revctx.Index
 	provider revctx.Provider
@@ -183,6 +188,9 @@ func (a *Architecture) changedExportedSymbols(st *State) []changedSym {
 			if !isExportedSymbol(fc.Language, d.Name, d.Signature) {
 				continue
 			}
+			if fc.Language == model.LangCPP && inAnonymousNamespace(src, d.StartLine) {
+				continue
+			}
 			if !definitionChanged(d, added) {
 				continue
 			}
@@ -311,6 +319,7 @@ func (a *Architecture) collectJobs(ctx context.Context, st *State, symbols []cha
 			ctx: revctx.Pack{
 				Items:     packed,
 				Freshness: revctx.FreshnessFresh,
+				Dropped:   omitted,
 			},
 			title: st.Change.Title,
 			root:  st.Change.RepoRoot,
@@ -365,10 +374,14 @@ func (a *Architecture) filterFindings(st *State, findings []model.Finding) ([]mo
 		switch f.RuleID {
 		case ruleAPIBreak, ruleContractDrift:
 			if !hasExternalCallerSpan(f, st.Change) {
-				notes = append(notes, "architecture: discarded "+f.RuleID+": missing caller span")
+				notes = append(notes, "architecture: discarded "+f.RuleID+": "+ReasonMissingCallerSite)
 				continue
 			}
-			if !architectureCallerInIndex(f, a.idx, st.Change) {
+			if !architectureClaimCheckable(f, st.Change) {
+				notes = append(notes, "architecture: discarded "+f.RuleID+": "+ReasonUnfalsifiableClaim)
+				continue
+			}
+			if !architectureCallerInIndex(f, a.idx, st.Change, a.cfg.Review.Architecture.Depth()) {
 				notes = append(notes, "architecture: discarded "+f.RuleID+": "+ReasonCallerSiteNotInIndex)
 				continue
 			}
@@ -413,9 +426,12 @@ func hasExternalCallerSpan(f model.Finding, cs *model.ChangeSet) bool {
 	return false
 }
 
-func architectureCallerInIndex(f model.Finding, idx *revctx.Index, cs *model.ChangeSet) bool {
+func architectureCallerInIndex(f model.Finding, idx *revctx.Index, cs *model.ChangeSet, depth int) bool {
 	if idx == nil {
 		return false
+	}
+	if depth < 1 {
+		depth = 2
 	}
 	symbols := symbolsFromFinding(f, idx, cs)
 	if len(symbols) == 0 {
@@ -430,7 +446,7 @@ func architectureCallerInIndex(f model.Finding, idx *revctx.Index, cs *model.Cha
 		for _, ref := range idx.ReferencesTo(name) {
 			allowed[key{ref.Path, ref.Line}] = struct{}{}
 		}
-		for _, ref := range idx.BlastRadius([]string{name}, 2) {
+		for _, ref := range idx.BlastRadius([]string{name}, depth) {
 			allowed[key{ref.Path, ref.Line}] = struct{}{}
 		}
 	}
@@ -596,7 +612,6 @@ func layerForPath(layers []config.Layer, path string) (config.Layer, bool) {
 }
 
 func layerForImport(layers []config.Layer, importPath string) (config.Layer, bool) {
-	slash := filepath.ToSlash(importPath)
 	var best config.Layer
 	bestLen := -1
 	for _, layer := range layers {
@@ -605,18 +620,57 @@ func layerForImport(layers []config.Layer, importPath string) (config.Layer, boo
 			if pref == "" {
 				continue
 			}
-			if slash == pref || strings.HasSuffix(slash, "/"+pref) || strings.Contains(slash, "/"+pref+"/") || strings.HasPrefix(slash, pref+"/") {
-				if len(pref) > bestLen {
-					best = layer
-					bestLen = len(pref)
-				}
+			if !importMatchesLayer(importPath, pref) {
+				continue
+			}
+			if len(pref) > bestLen {
+				best = layer
+				bestLen = len(pref)
 			}
 		}
 	}
 	return best, bestLen >= 0
 }
 
+func importMatchesLayer(importPath, layerPath string) bool {
+	slash := strings.Trim(filepath.ToSlash(importPath), "/")
+	pref := strings.Trim(filepath.ToSlash(layerPath), "/")
+	if pref == "" || slash == "" {
+		return false
+	}
+	if slash == pref || strings.HasPrefix(slash, pref+"/") || strings.HasSuffix(slash, "/"+pref) {
+		return true
+	}
+	// crate::db vs src/db: a trailing segment of the layer path may be a
+	// leading segment of the import. A middle-only substring (/api/ inside
+	// googleapis) is not a match.
+	layerSegs := strings.Split(pref, "/")
+	impSegs := strings.Split(slash, "/")
+	for i := 0; i < len(layerSegs); i++ {
+		suf := strings.Split(strings.Join(layerSegs[i:], "/"), "/")
+		if importHasPrefixSegments(impSegs, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func importHasPrefixSegments(imp, pref []string) bool {
+	if len(pref) == 0 || len(imp) < len(pref) {
+		return false
+	}
+	for i := range pref {
+		if imp[i] != pref[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func layerAllowed(from, to config.Layer) bool {
+	if from.Name != "" && from.Name == to.Name {
+		return true
+	}
 	for _, n := range from.MayDependOn {
 		if n == to.Name {
 			return true
@@ -626,6 +680,9 @@ func layerAllowed(from, to config.Layer) bool {
 }
 
 func resolveImportPath(lang model.Language, filePath, imp string) string {
+	if lang == model.LangPython {
+		return resolvePythonImport(filePath, imp)
+	}
 	if lang == model.LangC || lang == model.LangCPP {
 		if !strings.HasPrefix(imp, ".") {
 			return filepath.ToSlash(imp)
@@ -634,6 +691,26 @@ func resolveImportPath(lang model.Language, filePath, imp string) string {
 		return filepath.ToSlash(filepath.Clean(filepath.Join(dir, filepath.FromSlash(imp))))
 	}
 	return filepath.ToSlash(imp)
+}
+
+func resolvePythonImport(filePath, spec string) string {
+	spec = strings.TrimSpace(spec)
+	dots := 0
+	for dots < len(spec) && spec[dots] == '.' {
+		dots++
+	}
+	rest := strings.ReplaceAll(spec[dots:], ".", "/")
+	if dots == 0 {
+		return rest
+	}
+	dir := filepath.ToSlash(filepath.Dir(filePath))
+	for i := 0; i < dots-1; i++ {
+		dir = filepath.ToSlash(filepath.Dir(dir))
+	}
+	if rest == "" {
+		return strings.Trim(dir, "/")
+	}
+	return strings.Trim(filepath.ToSlash(filepath.Join(filepath.FromSlash(dir), filepath.FromSlash(rest))), "/")
 }
 
 func matchesForbiddenEdge(f model.Finding, edges []layerEdge) bool {
@@ -665,4 +742,204 @@ func findingLessArch(a, b model.Finding) bool {
 		return a.RuleID < b.RuleID
 	}
 	return a.Title < b.Title
+}
+
+// architectureClaimCheckable is the substance gate. An allowlisted rule id
+// plus a real indexed caller is not enough: the claim text must bind both
+// evidence spans and name a relation that a checker can confirm. A denylist
+// of words such as "coupling" is not this gate — those words can appear in
+// a checkable finding, and their absence is not a checkable finding.
+func architectureClaimCheckable(f model.Finding, cs *model.ChangeSet) bool {
+	defSpan, siteSpan, ok := splitArchitectureSpans(f, cs)
+	if !ok {
+		return false
+	}
+	claim := f.Title + " " + f.Description
+	if !claimBindsSpan(claim, defSpan.Snippet, siteSpan.Snippet) {
+		return false
+	}
+	if !claimBindsSpan(claim, siteSpan.Snippet, defSpan.Snippet) {
+		return false
+	}
+	switch f.RuleID {
+	case ruleAPIBreak:
+		return claimHasAPIBreakRelation(claim)
+	case ruleContractDrift:
+		return claimHasContractRelation(claim)
+	default:
+		return false
+	}
+}
+
+func splitArchitectureSpans(f model.Finding, cs *model.ChangeSet) (def, site model.EvidenceSpan, ok bool) {
+	changed := map[string]struct{}{}
+	if cs != nil {
+		for _, fc := range cs.Files {
+			if fc.NewPath != "" {
+				changed[fc.NewPath] = struct{}{}
+			}
+		}
+	}
+	var defs, sites []model.EvidenceSpan
+	for _, sp := range f.Evidence {
+		if _, in := changed[sp.Path]; in {
+			defs = append(defs, sp)
+			continue
+		}
+		if sp.Path != "" {
+			sites = append(sites, sp)
+		}
+	}
+	if len(defs) == 0 || len(sites) == 0 {
+		return model.EvidenceSpan{}, model.EvidenceSpan{}, false
+	}
+	return defs[0], sites[0], true
+}
+
+func claimBindsSpan(claim, snippet, other string) bool {
+	claimN := strings.ToLower(model.NormalizeCode(claim))
+	snipN := strings.ToLower(model.NormalizeCode(snippet))
+	otherN := strings.ToLower(model.NormalizeCode(other))
+	if snipN == "" || claimN == "" {
+		return false
+	}
+	rs := []rune(snipN)
+	const minFrag = 6
+	for n := len(rs); n >= minFrag; n-- {
+		for i := 0; i+n <= len(rs); i++ {
+			frag := string(rs[i : i+n])
+			if strings.Contains(otherN, frag) {
+				continue
+			}
+			if strings.Contains(claimN, frag) {
+				return true
+			}
+		}
+	}
+	for _, tok := range identTokens(snipN) {
+		if utf8.RuneCountInString(tok) < 4 {
+			continue
+		}
+		if strings.Contains(otherN, tok) {
+			continue
+		}
+		if tokenBoundedContains(claimN, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func identTokens(s string) []string {
+	var out []string
+	var b strings.Builder
+	flush := func() {
+		if b.Len() > 0 {
+			out = append(out, strings.ToLower(b.String()))
+			b.Reset()
+		}
+	}
+	for _, r := range s {
+		if isIdentRune(r) {
+			b.WriteRune(r)
+			continue
+		}
+		flush()
+	}
+	flush()
+	return out
+}
+
+func claimHasAPIBreakRelation(claim string) bool {
+	c := strings.ToLower(model.NormalizeCode(claim))
+	phrases := []string{
+		"compile",
+		"arity",
+		"argument",
+		"parameter",
+		"too few",
+		"too many",
+		"type mismatch",
+		"return type",
+		"extra return",
+		"new return",
+		"unexported",
+		"now private",
+		"visibility",
+		"wrong number",
+	}
+	for _, p := range phrases {
+		if strings.Contains(c, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func claimHasContractRelation(claim string) bool {
+	c := strings.ToLower(model.NormalizeCode(claim))
+	phrases := []string{
+		"zero value",
+		"zero-value",
+		"seriali",
+		"wire format",
+		"wire-format",
+		"version",
+		"unmarshal",
+		"decode",
+		"encode",
+		"error contract",
+		"error value",
+	}
+	for _, p := range phrases {
+		if strings.Contains(c, p) {
+			return true
+		}
+	}
+	return tokenBoundedContains(c, "nil")
+}
+
+func inAnonymousNamespace(src []byte, line int) bool {
+	lines := splitFileLines(src)
+	type frame struct{ anon bool }
+	var stack []frame
+	for i, ln := range lines {
+		if i+1 >= line {
+			break
+		}
+		trim := strings.TrimSpace(ln)
+		if c := strings.Index(trim, "//"); c >= 0 {
+			trim = strings.TrimSpace(trim[:c])
+		}
+		opensAnon := anonymousNamespaceOpen(trim)
+		for _, r := range ln {
+			switch r {
+			case '{':
+				stack = append(stack, frame{anon: opensAnon})
+				opensAnon = false
+			case '}':
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+			}
+		}
+	}
+	for _, f := range stack {
+		if f.anon {
+			return true
+		}
+	}
+	return false
+}
+
+func anonymousNamespaceOpen(trim string) bool {
+	s := strings.TrimSpace(trim)
+	if strings.HasPrefix(s, "inline ") {
+		s = strings.TrimSpace(s[len("inline "):])
+	}
+	if !strings.HasPrefix(s, "namespace") {
+		return false
+	}
+	rest := strings.TrimSpace(s[len("namespace"):])
+	return strings.HasPrefix(rest, "{")
 }

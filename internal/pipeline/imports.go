@@ -49,15 +49,20 @@ func parseGoImports(src []byte) []importEdge {
 			}
 			continue
 		}
-		if trim == "import (" {
-			inGroup = true
+		if !strings.HasPrefix(trim, "import") {
 			continue
 		}
-		if strings.HasPrefix(trim, "import ") {
-			rest := strings.TrimSpace(strings.TrimPrefix(trim, "import "))
-			if p, ok := goImportPath(rest); ok {
+		rest := strings.TrimSpace(trim[len("import"):])
+		if strings.HasPrefix(rest, "(") {
+			inGroup = true
+			after := strings.TrimSpace(strings.TrimPrefix(rest, "("))
+			if p, ok := goImportPath(after); ok {
 				out = append(out, importEdge{ImportPath: p, Line: lineNo, Text: raw})
 			}
+			continue
+		}
+		if p, ok := goImportPath(rest); ok {
+			out = append(out, importEdge{ImportPath: p, Line: lineNo, Text: raw})
 		}
 	}
 	return out
@@ -93,21 +98,41 @@ func parsePythonImports(src []byte) []importEdge {
 		trim := strings.TrimSpace(raw)
 		if strings.HasPrefix(trim, "from ") {
 			rest := strings.TrimSpace(strings.TrimPrefix(trim, "from "))
-			mod, _, _ := strings.Cut(rest, " import ")
+			mod, names, found := strings.Cut(rest, " import ")
 			mod = strings.TrimSpace(mod)
-			if mod != "" && mod != "." {
-				out = append(out, importEdge{ImportPath: strings.ReplaceAll(mod, ".", "/"), Line: lineNo, Text: raw})
+			if !found || mod == "" {
+				continue
 			}
+			if mod == "." {
+				for _, name := range pythonImportedNames(names) {
+					out = append(out, importEdge{ImportPath: "." + name, Line: lineNo, Text: raw})
+				}
+				continue
+			}
+			out = append(out, importEdge{ImportPath: mod, Line: lineNo, Text: raw})
 			continue
 		}
 		if strings.HasPrefix(trim, "import ") {
 			rest := strings.TrimSpace(strings.TrimPrefix(trim, "import "))
-			mod, _, _ := strings.Cut(rest, " as ")
-			mod, _, _ = strings.Cut(mod, ",")
-			mod = strings.TrimSpace(mod)
-			if mod != "" {
-				out = append(out, importEdge{ImportPath: strings.ReplaceAll(mod, ".", "/"), Line: lineNo, Text: raw})
+			for _, part := range strings.Split(rest, ",") {
+				mod, _, _ := strings.Cut(strings.TrimSpace(part), " as ")
+				mod = strings.TrimSpace(mod)
+				if mod != "" {
+					out = append(out, importEdge{ImportPath: mod, Line: lineNo, Text: raw})
+				}
 			}
+		}
+	}
+	return out
+}
+
+func pythonImportedNames(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		name, _, _ := strings.Cut(strings.TrimSpace(part), " as ")
+		name = strings.TrimSpace(name)
+		if name != "" && name != "*" {
+			out = append(out, name)
 		}
 	}
 	return out
@@ -117,55 +142,151 @@ func parseRustImports(src []byte) []importEdge {
 	var out []importEdge
 	sc := bufio.NewScanner(strings.NewReader(string(src)))
 	lineNo := 0
+	prev := ""
 	for sc.Scan() {
 		lineNo++
 		raw := strings.TrimRight(sc.Text(), "\r")
 		trim := strings.TrimSpace(raw)
-		if strings.HasPrefix(trim, "use ") {
-			rest := strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(trim, "use ")), ";")
-			rest = strings.TrimSuffix(rest, "::")
-			if rest != "" {
-				out = append(out, importEdge{ImportPath: rest, Line: lineNo, Text: raw})
-			}
+		if trim == "" {
 			continue
 		}
-		if strings.HasPrefix(trim, "mod ") {
-			rest := strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(trim, "mod ")), ";")
-			if rest != "" {
-				out = append(out, importEdge{ImportPath: rest, Line: lineNo, Text: raw})
-			}
+		cfgGated := strings.HasPrefix(prev, "#[cfg")
+		prev = trim
+		_, rest, ok := rustUseOrMod(trim)
+		if !ok {
+			continue
 		}
+		if cfgGated {
+			continue
+		}
+		path := rustPathToSlash(rest)
+		if path == "" {
+			continue
+		}
+		out = append(out, importEdge{ImportPath: path, Line: lineNo, Text: raw})
 	}
 	return out
+}
+
+func rustUseOrMod(trim string) (kw, rest string, ok bool) {
+	s := strings.TrimSpace(trim)
+	if strings.HasPrefix(s, "pub ") {
+		s = strings.TrimSpace(s[len("pub "):])
+	} else if strings.HasPrefix(s, "pub(") {
+		if i := strings.Index(s, ")"); i >= 0 {
+			s = strings.TrimSpace(s[i+1:])
+		}
+	}
+	switch {
+	case strings.HasPrefix(s, "use "):
+		return "use", strings.TrimSpace(s[len("use "):]), true
+	case strings.HasPrefix(s, "mod "):
+		return "mod", strings.TrimSpace(s[len("mod "):]), true
+	default:
+		return "", "", false
+	}
+}
+
+func rustPathToSlash(p string) string {
+	p = strings.TrimSpace(strings.TrimSuffix(p, ";"))
+	if i := strings.Index(p, "{"); i >= 0 {
+		p = strings.TrimSpace(p[:i])
+		p = strings.TrimSuffix(p, "::")
+	}
+	p = strings.TrimSuffix(p, "::")
+	for {
+		switch {
+		case strings.HasPrefix(p, "crate::"):
+			p = p[len("crate::"):]
+		case strings.HasPrefix(p, "self::"):
+			p = p[len("self::"):]
+		case strings.HasPrefix(p, "super::"):
+			p = p[len("super::"):]
+		case strings.HasPrefix(p, "::"):
+			p = p[2:]
+		default:
+			return strings.ReplaceAll(p, "::", "/")
+		}
+	}
 }
 
 func parseCIncludes(src []byte) []importEdge {
 	var out []importEdge
 	sc := bufio.NewScanner(strings.NewReader(string(src)))
 	lineNo := 0
+	ifDepth := 0
+	guard := ""
+	sawGuardDefine := false
 	for sc.Scan() {
 		lineNo++
 		raw := strings.TrimRight(sc.Text(), "\r")
 		trim := strings.TrimSpace(raw)
-		if !strings.HasPrefix(trim, "#include") {
+		if !strings.HasPrefix(trim, "#") {
 			continue
 		}
-		rest := strings.TrimSpace(strings.TrimPrefix(trim, "#include"))
-		if !strings.HasPrefix(rest, "\"") {
-			continue
+		rest := strings.TrimSpace(strings.TrimPrefix(trim, "#"))
+		directive, arg, _ := strings.Cut(rest, " ")
+		directive = strings.ToLower(strings.TrimSpace(directive))
+		arg = strings.TrimSpace(arg)
+		switch directive {
+		case "ifndef":
+			if ifDepth == 0 && guard == "" {
+				guard = strings.TrimSpace(strings.Trim(arg, "()"))
+			}
+			ifDepth++
+		case "if":
+			if ifDepth == 0 && guard == "" && strings.Contains(strings.ToLower(arg), "defined") {
+				guard = "if-defined"
+			}
+			ifDepth++
+		case "ifdef":
+			ifDepth++
+		case "define":
+			if guard != "" && !sawGuardDefine && ifDepth == 1 {
+				name, _, _ := strings.Cut(arg, " ")
+				if name == guard {
+					sawGuardDefine = true
+				}
+			}
+		case "endif":
+			if ifDepth > 0 {
+				ifDepth--
+			}
+			if ifDepth == 0 {
+				guard = ""
+				sawGuardDefine = false
+			}
+		case "include":
+			bodyDepth := ifDepth
+			if guard != "" && sawGuardDefine && ifDepth >= 1 {
+				bodyDepth = ifDepth - 1
+			}
+			if bodyDepth > 0 {
+				continue
+			}
+			if p, ok := cQuotedInclude(arg); ok {
+				out = append(out, importEdge{ImportPath: p, Line: lineNo, Text: raw})
+			}
 		}
-		rest = rest[1:]
-		j := strings.Index(rest, "\"")
-		if j < 0 {
-			continue
-		}
-		p := rest[:j]
-		if p == "" {
-			continue
-		}
-		out = append(out, importEdge{ImportPath: filepath.ToSlash(p), Line: lineNo, Text: raw})
 	}
 	return out
+}
+
+func cQuotedInclude(arg string) (string, bool) {
+	arg = strings.TrimSpace(arg)
+	if !strings.HasPrefix(arg, "\"") {
+		return "", false
+	}
+	rest := arg[1:]
+	j := strings.Index(rest, "\"")
+	if j < 0 {
+		return "", false
+	}
+	p := filepath.ToSlash(rest[:j])
+	if p == "" {
+		return "", false
+	}
+	return p, true
 }
 
 func isExportedSymbol(lang model.Language, name, signature string) bool {

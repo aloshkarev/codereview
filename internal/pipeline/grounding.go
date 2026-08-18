@@ -55,6 +55,7 @@ const (
 	ReasonCallerSiteNotInIndex              = "caller_site_not_in_index"
 	ReasonLayerEdgeNotFound                 = "layer_edge_not_found"
 	ReasonUnfalsifiableClaim                = "unfalsifiable_claim"
+	ReasonIndexUnavailable                  = "index_unavailable"
 )
 
 type GroundingResult struct {
@@ -105,6 +106,9 @@ func (r OSFileReader) ReadFile(path string) ([]byte, error) {
 
 func allowsOutOfChangeSet(f model.Finding, cs *model.ChangeSet, req rules.EvidenceReq) bool {
 	if req.PrimaryOnChangedLine {
+		return false
+	}
+	if f.Category != string(rules.ClassArchitecture) {
 		return false
 	}
 	if cs == nil {

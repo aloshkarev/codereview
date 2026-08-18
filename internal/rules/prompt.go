@@ -156,7 +156,7 @@ func buildView(p *Pack, in Input) (promptView, error) {
 		EnclosingTruncated: truncated,
 		ContextFreshness:   fresh,
 		ContextItems:       ctxItems,
-		ContextDropped:     dropped,
+		ContextDropped:     dropped + in.Context.Dropped,
 		KnownFindings:      findings,
 		Extra:              sortedKV(in.Extra),
 		PackID:             p.ID,
@@ -364,7 +364,7 @@ func (r *Registry) RenderCritic(in CriticInput) (Prompt, error) {
 		EnclosingTruncated: truncated,
 		ContextFreshness:   fresh,
 		ContextItems:       ctxItems,
-		ContextDropped:     dropped,
+		ContextDropped:     dropped + in.Context.Dropped,
 	}
 	sys, err := execTemplate(r.criticSys, view)
 	if err != nil {

@@ -276,6 +276,8 @@ func (a AggregateConfig) FailWhenDegraded() bool {
 
 // ArchitectureConfig is the T17 overlay. Pointers preserve omitted vs
 // explicit zero (Task 10). An empty Layers list disables layering checks.
+// Intra-layer imports are allowed by default; a layer need not list itself
+// in MayDependOn.
 type ArchitectureConfig struct {
 	Enabled     *bool     `yaml:"enabled"`
 	MaxDepth    *int      `yaml:"max_depth"`
@@ -287,7 +289,7 @@ type ArchitectureConfig struct {
 type Layer struct {
 	Name        string   `yaml:"name"`
 	Paths       []string `yaml:"paths"`
-	MayDependOn []string `yaml:"may_depend_on"`
+	MayDependOn []string `yaml:"may_depend_on"` // same-layer edges are allowed by default; listing self is optional
 }
 
 func (a ArchitectureConfig) EnabledPass() bool {

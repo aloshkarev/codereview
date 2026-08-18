@@ -436,17 +436,30 @@ func hunkForFinding(cs *model.ChangeSet, f model.Finding) (model.Hunk, model.Lan
 	if cs == nil {
 		return model.Hunk{}, ""
 	}
-	fc, ok := cs.FileByNewPath(f.Path)
-	if !ok {
-		return model.Hunk{}, ""
+	try := func(path string, line int) (model.Hunk, model.Language, bool) {
+		fc, ok := cs.FileByNewPath(path)
+		if !ok {
+			return model.Hunk{}, "", false
+		}
+		if h, ok := fc.HunkForNewLine(line); ok && h != nil {
+			return *h, fc.Language, true
+		}
+		if len(fc.Hunks) > 0 {
+			return fc.Hunks[0], fc.Language, true
+		}
+		return model.Hunk{}, fc.Language, true
 	}
-	if h, ok := fc.HunkForNewLine(f.Line); ok && h != nil {
-		return *h, fc.Language
+	// Prefer a changed-file evidence span so an out-of-diff primary still
+	// shows the critic the hunk that actually changed.
+	for _, sp := range f.Evidence {
+		if h, lang, ok := try(sp.Path, sp.StartLine); ok {
+			return h, lang
+		}
 	}
-	if len(fc.Hunks) > 0 {
-		return fc.Hunks[0], fc.Language
+	if h, lang, ok := try(f.Path, f.Line); ok {
+		return h, lang
 	}
-	return model.Hunk{}, fc.Language
+	return model.Hunk{}, ""
 }
 
 func appendNote(notes []string, note string) []string {

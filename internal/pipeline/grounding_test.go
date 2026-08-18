@@ -3,6 +3,7 @@ package pipeline
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"gitlab.local/tools/codereview/internal/model"
@@ -560,6 +561,41 @@ func TestGroundingRejectionOmitsOutOfDiffKeepNote(t *testing.T) {
 	}
 	if !hasReason(got.Reasons, ReasonSpanMismatch) {
 		t.Errorf("reasons = %v, want span_mismatch", got.Reasons)
+	}
+}
+
+func TestGroundingCorrectnessDoesNotInheritArchitectureOutOfChangeSet(t *testing.T) {
+	root := defaultArchRepo(t)
+	files := memFiles{
+		archAPIPath:    archAPIFile(),
+		archCallerPath: archCallerFile(),
+	}
+	f := model.Finding{
+		RuleID:      "crev.correctness.off-by-one",
+		Category:    "correctness",
+		Title:       "ghost caller",
+		Description: "a correctness finding citing an architecture-shaped evidence req",
+		Severity:    model.SeverityMajor,
+		Confidence:  0.9,
+		Path:        archCallerPath,
+		Line:        6,
+		EndLine:     6,
+		Evidence: []model.EvidenceSpan{
+			{Path: archAPIPath, StartLine: 5, EndLine: 5, Snippet: archOpenSig},
+			{Path: archCallerPath, StartLine: 6, EndLine: 6, Snippet: strings.TrimSpace(archCallerLine)},
+		},
+	}
+	reg := testRegistry(t)
+	pack, ok := reg.Pack("architecture")
+	if !ok {
+		t.Fatal("architecture pack missing")
+	}
+	got := CheckGrounding(f, files, archChange(root), pack.Evidence)
+	if got.Grounded {
+		t.Fatal("correctness finding inherited architecture out-of-changeset relaxation")
+	}
+	if !hasReason(got.Reasons, ReasonPathNotInChangeSet) {
+		t.Errorf("reasons = %v, want %s", got.Reasons, ReasonPathNotInChangeSet)
 	}
 }
 

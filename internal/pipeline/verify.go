@@ -206,9 +206,13 @@ func (v *Verify) checkArchitectureCaller(f model.Finding, st *State) GroundingRe
 		return GroundingResult{Grounded: true}
 	}
 	if v == nil || v.idx == nil {
-		return GroundingResult{Grounded: true}
+		return GroundingResult{Reasons: []string{ReasonIndexUnavailable}}
 	}
-	if architectureCallerInIndex(f, v.idx, st.Change) {
+	if !architectureClaimCheckable(f, st.Change) {
+		return GroundingResult{Reasons: []string{ReasonUnfalsifiableClaim}}
+	}
+	depth := v.review.Architecture.Depth()
+	if architectureCallerInIndex(f, v.idx, st.Change, depth) {
 		return GroundingResult{Grounded: true}
 	}
 	return GroundingResult{Reasons: []string{ReasonCallerSiteNotInIndex}}
