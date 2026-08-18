@@ -101,12 +101,12 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 		rawResp, n, err := c.completeTiers(callCtx, profile, msgs, req.Stop, schemaName, schemaJSON)
 		httpAttempts += n
 		if err != nil {
-			c.addUsage(rawResp.Usage)
 			return Response{Attempts: httpAttempts, Usage: rawResp.Usage, Model: rawResp.Model, Tier: rawResp.Tier}, err
 		}
 		c.addUsage(rawResp.Usage)
 		text := rawResp.Text
 		if req.Schema == nil {
+			c.noteAcceptedTier(rawResp.Tier)
 			c.log.Info("llm complete", "role", req.Role, "model", rawResp.Model, "tier", rawResp.Tier.String(), "attempts", httpAttempts)
 			return Response{Text: text, Model: rawResp.Model, Usage: rawResp.Usage, Attempts: httpAttempts, Tier: rawResp.Tier}, nil
 		}
@@ -121,6 +121,7 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 			c.log.Debug("llm schema invalid", "err", err.Error(), "excerpt", capString(c.redact(string(extracted)), debugBodyCap))
 			continue
 		}
+		c.noteAcceptedTier(rawResp.Tier)
 		c.log.Info("llm complete", "role", req.Role, "model", rawResp.Model, "tier", rawResp.Tier.String(), "attempts", httpAttempts)
 		c.log.Debug("llm completion excerpt", "excerpt", capString(c.redact(string(extracted)), debugBodyCap))
 		return Response{Text: string(extracted), Model: rawResp.Model, Usage: rawResp.Usage, Attempts: httpAttempts, Tier: rawResp.Tier}, nil
@@ -151,10 +152,11 @@ func (c *Client) completeTiers(ctx context.Context, profile config.RoleConfig, m
 		}
 		var tu *tierUnsupportedError
 		if errors.As(err, &tu) && tier < TierExtract {
-			c.markFailed(tier)
+			c.markFailed(tier, tu)
 			last = err
 			continue
 		}
+		c.logSchemaHTTPError(tier, err)
 		return Response{Usage: resp.Usage, Model: resp.Model}, attempts, err
 	}
 	if last == nil {
@@ -268,6 +270,8 @@ func (c *Client) roundTrip(ctx context.Context, body []byte) (Response, bool, ti
 		return Response{}, true, 0, &TransportError{Err: fmt.Errorf("%s", c.redact(err.Error()))}
 	}
 	if len(raw) > maxResponseBody {
+		// Remainder must be drained so HTTP/1.1 can reuse the connection.
+		_, _ = io.Copy(io.Discard, httpResp.Body)
 		return Response{}, false, 0, fmt.Errorf("llm: response body exceeded %d-byte cap", maxResponseBody)
 	}
 
@@ -278,7 +282,7 @@ func (c *Client) roundTrip(ctx context.Context, body []byte) (Response, bool, ti
 	}
 	if httpResp.StatusCode == http.StatusBadRequest || httpResp.StatusCode == http.StatusUnprocessableEntity {
 		he := &HTTPError{StatusCode: httpResp.StatusCode, Excerpt: c.excerpt(raw)}
-		if constrainedRequest(body) {
+		if constrainedRequest(body) && classifyConstrainedHTTPError(he.Excerpt) == constrainedUnsupportedField {
 			return Response{}, false, 0, &tierUnsupportedError{status: httpResp.StatusCode, err: he}
 		}
 		return Response{}, false, 0, he
@@ -308,6 +312,92 @@ func (c *Client) roundTrip(ctx context.Context, body []byte) (Response, bool, ti
 
 func constrainedRequest(body []byte) bool {
 	return bytes.Contains(body, []byte(`"response_format"`)) || bytes.Contains(body, []byte(`"structured_outputs"`))
+}
+
+// constrainedErrorKind is the conservative classification of HTTP 400/422
+// on a request that included response_format or structured_outputs.
+type constrainedErrorKind int
+
+const (
+	// constrainedSchemaProblem: fail the call, do not memoize, do not fall through.
+	constrainedSchemaProblem constrainedErrorKind = iota
+	// constrainedUnsupportedField: memoize the tier and try the next one.
+	constrainedUnsupportedField
+)
+
+// classifyConstrainedHTTPError distinguishes "this server does not accept
+// this constrained-decoding field" from "our schema failed to compile".
+//
+// The match is a substring heuristic on the (already redacted, capped)
+// response body. Conservative rule: unconstrained generation is a
+// false-positive-control regression, so anything that is not clearly an
+// unknown-parameter rejection is treated as a schema problem and fails
+// the call rather than silently dropping to extract.
+//
+// Schema compilation (fail the call) if the body contains any of:
+// invalid schema, unknown keyword, $ref, $defs, failed to compile,
+// schema compilation, or "keyword" other than "unexpected keyword argument".
+// Bare "schema" / "json_schema" are not compilation markers: servers that
+// reject the field itself often echo `json_schema` in
+// "Unknown parameter: json_schema".
+//
+// Unknown-parameter (fall through) only if there is no compilation marker
+// and the body names an unknown/unsupported request parameter
+// ("unknown parameter", "not supported", "response_format unknown", …).
+//
+// Empty, generic ("bad request"), or otherwise ambiguous bodies fail closed.
+func classifyConstrainedHTTPError(excerpt string) constrainedErrorKind {
+	lower := strings.ToLower(excerpt)
+	if looksLikeSchemaCompilation(lower) {
+		return constrainedSchemaProblem
+	}
+	if looksLikeUnknownParameter(lower) {
+		return constrainedUnsupportedField
+	}
+	return constrainedSchemaProblem
+}
+
+func looksLikeSchemaCompilation(lower string) bool {
+	if strings.Contains(lower, "$ref") || strings.Contains(lower, "$defs") {
+		return true
+	}
+	if strings.Contains(lower, "invalid schema") {
+		return true
+	}
+	if strings.Contains(lower, "unknown keyword") {
+		return true
+	}
+	if strings.Contains(lower, "schema compilation") || strings.Contains(lower, "failed to compile") {
+		return true
+	}
+	if strings.Contains(lower, "keyword") && !strings.Contains(lower, "unexpected keyword argument") {
+		return true
+	}
+	return false
+}
+
+func looksLikeUnknownParameter(lower string) bool {
+	markers := []string{
+		"unknown parameter",
+		"unknown field",
+		"extra field",
+		"extra inputs are not permitted",
+		"unexpected keyword argument",
+		"not a valid parameter",
+		"is not supported",
+		"not supported",
+		"unrecognized",
+		"unexpected field",
+	}
+	for _, m := range markers {
+		if strings.Contains(lower, m) {
+			return true
+		}
+	}
+	if strings.Contains(lower, "unknown") && (strings.Contains(lower, "response_format") || strings.Contains(lower, "structured_outputs")) {
+		return true
+	}
+	return false
 }
 
 func (c *Client) withCallTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -348,14 +438,39 @@ func (c *Client) tierFailed(t Tier) bool {
 	return c.failed[t]
 }
 
-func (c *Client) markFailed(t Tier) {
+func (c *Client) markFailed(t Tier, tu *tierUnsupportedError) {
 	if t >= TierExtract {
 		return
 	}
 	c.mu.Lock()
 	c.failed[t] = true
 	c.mu.Unlock()
-	c.log.Info("llm structured-output tier failed; will not retry this tier", "tier", t.String())
+	status := 0
+	excerpt := ""
+	if tu != nil {
+		status = tu.status
+		var he *HTTPError
+		if errors.As(tu, &he) {
+			excerpt = he.Excerpt
+		}
+	}
+	c.log.Info("llm structured-output tier failed; will not retry this tier",
+		"tier", t.String(), "status", status, "excerpt", excerpt)
+}
+
+func (c *Client) logSchemaHTTPError(tier Tier, err error) {
+	if tier >= TierExtract {
+		return
+	}
+	var he *HTTPError
+	if !errors.As(err, &he) {
+		return
+	}
+	if he.StatusCode != http.StatusBadRequest && he.StatusCode != http.StatusUnprocessableEntity {
+		return
+	}
+	c.log.Info("llm structured-output schema rejected; not falling through",
+		"tier", tier.String(), "status", he.StatusCode, "excerpt", he.Excerpt)
 }
 
 func (c *Client) resolveRole(role string) config.RoleConfig {
@@ -408,6 +523,15 @@ func (c *Client) addUsage(u Usage) {
 	} else {
 		c.usage.UnknownCalls++
 	}
+}
+
+func (c *Client) noteAcceptedTier(t Tier) {
+	if t < TierJSONSchema || int(t) >= 4 {
+		return
+	}
+	c.mu.Lock()
+	c.usage.CompletionsByTier[t]++
+	c.mu.Unlock()
 }
 
 func (c *Client) backoff(attempt int) time.Duration {

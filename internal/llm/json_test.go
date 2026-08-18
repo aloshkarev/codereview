@@ -3,6 +3,7 @@ package llm
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"testing"
 )
 
@@ -101,12 +102,64 @@ func TestExtractJSONNoJSON(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error")
 	}
+	var se *SchemaError
+	if !errors.As(err, &se) {
+		t.Fatalf("err %T %v, want *SchemaError", err, err)
+	}
 }
 
 func TestExtractJSONTruncated(t *testing.T) {
 	_, err := ExtractJSON(`{"a":1`)
 	if err == nil {
 		t.Fatal("expected error for truncated JSON")
+	}
+	var se *SchemaError
+	if !errors.As(err, &se) {
+		t.Fatalf("err %T %v, want *SchemaError", err, err)
+	}
+	if se.Path != "$" {
+		t.Errorf("Path = %q, want $", se.Path)
+	}
+}
+
+func TestExtractJSONSkipsInvalidLeadingBraceInProse(t *testing.T) {
+	raw, err := ExtractJSON("looking at foo { bar }\n```json\n{\"a\":1}\n```")
+	if err != nil {
+		t.Fatalf("ExtractJSON: %v", err)
+	}
+	if string(raw) != `{"a":1}` {
+		t.Errorf("got %s, want {\"a\":1}", raw)
+	}
+}
+
+func TestExtractJSONSkipsIncompleteBraceThenObject(t *testing.T) {
+	raw, err := ExtractJSON("the block { is incomplete\n{\"a\":1}")
+	if err != nil {
+		t.Fatalf("ExtractJSON: %v", err)
+	}
+	if string(raw) != `{"a":1}` {
+		t.Errorf("got %s, want {\"a\":1}", raw)
+	}
+}
+
+func TestExtractJSONFirstOfTwoAdjacentObjects(t *testing.T) {
+	raw, err := ExtractJSON(`{"a":1}{"b":2}`)
+	if err != nil {
+		t.Fatalf("ExtractJSON: %v", err)
+	}
+	if string(raw) != `{"a":1}` {
+		t.Errorf("got %s, want first object only", raw)
+	}
+}
+
+func TestExtractJSONUnbalancedStillFailsClosed(t *testing.T) {
+	_, err := ExtractJSON(`{"a":1`)
+	if err == nil {
+		t.Fatal("expected error for unbalanced input")
+	}
+	var se *SchemaError
+	if !errors.As(err, &se) {
+		t.Fatalf("err %T %v, want *SchemaError", err, err)
 	}
 }
 

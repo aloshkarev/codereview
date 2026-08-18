@@ -159,6 +159,9 @@ func TestTier1TypedSuccess(t *testing.T) {
 	if resp.Tier != TierJSONSchema {
 		t.Errorf("Tier = %v, want TierJSONSchema", resp.Tier)
 	}
+	if c.Usage().CompletionsByTier[TierJSONSchema] != 1 {
+		t.Errorf("CompletionsByTier[json_schema] = %d, want 1", c.Usage().CompletionsByTier[TierJSONSchema])
+	}
 	if resp.Model != "test-model" {
 		t.Errorf("Model = %q", resp.Model)
 	}
@@ -324,6 +327,9 @@ func TestTier3FallbackAfterBothConstrainedTiersRejected(t *testing.T) {
 	if resp.Tier != TierExtract {
 		t.Errorf("Tier = %v", resp.Tier)
 	}
+	if got := c.Usage().CompletionsByTier[TierExtract]; got != 1 {
+		t.Errorf("CompletionsByTier[extract] = %d, want 1", got)
+	}
 }
 
 func TestTier3BracesInsideStringLiterals(t *testing.T) {
@@ -421,6 +427,10 @@ func TestTruncatedJSON(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for truncated JSON")
 	}
+	var se *SchemaError
+	if !errors.As(err, &se) {
+		t.Fatalf("err %T %v, want *SchemaError", err, err)
+	}
 }
 
 func TestEmptyChoices(t *testing.T) {
@@ -438,6 +448,9 @@ func TestEmptyChoices(t *testing.T) {
 	var ne *NoChoicesError
 	if !errors.As(err, &ne) {
 		t.Fatalf("err %T %v, want *NoChoicesError", err, err)
+	}
+	if c.Usage().UnknownCalls != 0 {
+		t.Errorf("UnknownCalls = %d, want 0 (failed call is not accounted)", c.Usage().UnknownCalls)
 	}
 }
 
@@ -564,6 +577,9 @@ func Test400IsNotRetried(t *testing.T) {
 	if strings.Contains(err.Error(), testAPIKey) {
 		t.Errorf("error leaked API key: %v", err)
 	}
+	if c.Usage().UnknownCalls != 0 {
+		t.Errorf("UnknownCalls = %d, want 0 (failed HTTP is not accounted)", c.Usage().UnknownCalls)
+	}
 }
 
 func TestContextCanceledMidFlight(t *testing.T) {
@@ -673,6 +689,9 @@ func TestTokenAccountingWithAndWithoutUsage(t *testing.T) {
 	}
 	if sum.UnknownCalls != 1 {
 		t.Errorf("UnknownCalls = %d, want 1", sum.UnknownCalls)
+	}
+	if sum.CompletionsByTier[TierJSONSchema] != 2 {
+		t.Errorf("CompletionsByTier[json_schema] = %d, want 2", sum.CompletionsByTier[TierJSONSchema])
 	}
 }
 
@@ -846,6 +865,9 @@ func TestConcurrentCompleteRace(t *testing.T) {
 	if sum.PromptTokens != n || sum.CompletionTokens != n || sum.TotalTokens != 2*n {
 		t.Errorf("aggregate = %+v, want %d/%d/%d", sum, n, n, 2*n)
 	}
+	if sum.CompletionsByTier[TierJSONSchema] != n {
+		t.Errorf("CompletionsByTier[json_schema] = %d, want %d", sum.CompletionsByTier[TierJSONSchema], n)
+	}
 }
 
 func TestFakeRecordsAndReturnsByRole(t *testing.T) {
@@ -868,8 +890,8 @@ func TestHTTPErrorExcerptIsCappedAndRedacted(t *testing.T) {
 	c, _ := newTestClient(t, cfg, testAPIKey, nil, func(w http.ResponseWriter, r *http.Request) {
 		decodeBody(t, r)
 		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("prefix " + testAPIKey + " "))
 		_, _ = w.Write(bytes.Repeat([]byte("x"), 20_000))
-		_, _ = w.Write([]byte(testAPIKey))
 	})
 	_, _, err := CompleteJSON[sampleOut](context.Background(), c, Request{
 		Role: "review", User: "u", Schema: sampleOutSchema(),
@@ -915,5 +937,229 @@ func TestRoleSelectsSamplingParams(t *testing.T) {
 	}
 	if body["top_p"] != 0.5 {
 		t.Errorf("top_p = %#v", body["top_p"])
+	}
+}
+
+func TestRetry429WithRetryAfterHTTPDate(t *testing.T) {
+	var n atomic.Int32
+	var slept []time.Duration
+	c, _ := newTestClient(t, testLLMConfig(""), "", nil, func(w http.ResponseWriter, r *http.Request) {
+		decodeBody(t, r)
+		if n.Add(1) == 1 {
+			when := time.Now().Add(3 * time.Second).UTC()
+			w.Header().Set("Retry-After", when.Format(http.TimeFormat))
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"slow down"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(completionJSON(`{"title":"ok","confidence":1}`, nil))
+	})
+	c.sleep = func(_ context.Context, d time.Duration) error {
+		slept = append(slept, d)
+		return nil
+	}
+	if _, _, err := CompleteJSON[sampleOut](context.Background(), c, Request{
+		Role: "review", User: "u", Schema: sampleOutSchema(),
+	}); err != nil {
+		t.Fatalf("CompleteJSON: %v", err)
+	}
+	if n.Load() != 2 {
+		t.Errorf("calls = %d, want 2", n.Load())
+	}
+	if len(slept) != 1 {
+		t.Fatalf("sleeps = %v, want one Retry-After delay", slept)
+	}
+	if slept[0] < 2*time.Second || slept[0] > 4*time.Second {
+		t.Errorf("sleep = %s, want ~3s from HTTP-date Retry-After", slept[0])
+	}
+}
+
+func TestClassifyConstrainedHTTPError(t *testing.T) {
+	tests := []struct {
+		body string
+		want constrainedErrorKind
+	}{
+		{`{"error":{"message":"Unknown parameter: response_format"}}`, constrainedUnsupportedField},
+		{`{"error":{"message":"Unknown parameter: json_schema"}}`, constrainedUnsupportedField},
+		{`{"error":{"message":"response_format not supported"}}`, constrainedUnsupportedField},
+		{`{"error":{"message":"structured_outputs unknown"}}`, constrainedUnsupportedField},
+		{`{"error":{"message":"response_format unknown"}}`, constrainedUnsupportedField},
+		{`Invalid schema: unknown keyword $typo`, constrainedSchemaProblem},
+		{`jsonschema: $ref not found`, constrainedSchemaProblem},
+		{`$defs missing`, constrainedSchemaProblem},
+		{`failed to compile guided json`, constrainedSchemaProblem},
+		{``, constrainedSchemaProblem},
+		{`bad request`, constrainedSchemaProblem},
+	}
+	for _, tt := range tests {
+		if got := classifyConstrainedHTTPError(tt.body); got != tt.want {
+			t.Errorf("classify(%q) = %v, want %v", tt.body, got, tt.want)
+		}
+	}
+}
+
+func TestUnknownParameter400FallsThroughAndLogsExcerpt(t *testing.T) {
+	var logBuf bytes.Buffer
+	var n atomic.Int32
+	c, _ := newTestClient(t, testLLMConfig(""), testAPIKey, testLog(&logBuf), func(w http.ResponseWriter, r *http.Request) {
+		body := decodeBody(t, r)
+		i := n.Add(1)
+		if _, ok := body["response_format"]; ok {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"Unknown parameter: response_format key=` + testAPIKey + `"}}`))
+			return
+		}
+		if i < 1 {
+			t.Error("unexpected call")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(completionJSON(`{"title":"from-tier-2","confidence":0.4}`, nil))
+	})
+	got, resp, err := CompleteJSON[sampleOut](context.Background(), c, Request{
+		Role: "review", User: "u", Schema: sampleOutSchema(),
+	})
+	if err != nil {
+		t.Fatalf("CompleteJSON: %v", err)
+	}
+	if got.Title != "from-tier-2" {
+		t.Errorf("Title = %q", got.Title)
+	}
+	if resp.Tier != TierVLLMStructured {
+		t.Errorf("Tier = %v, want TierVLLMStructured", resp.Tier)
+	}
+	if n.Load() != 2 {
+		t.Errorf("calls = %d, want 2 (tier1 unsupported + tier2 ok)", n.Load())
+	}
+	logs := logBuf.String()
+	if strings.Contains(logs, testAPIKey) {
+		t.Errorf("log leaked API key: %s", logs)
+	}
+	if !strings.Contains(logs, "llm structured-output tier failed; will not retry this tier") {
+		t.Errorf("missing tier-failed Info log: %s", logs)
+	}
+	if !strings.Contains(logs, "tier=json_schema") {
+		t.Errorf("missing tier=json_schema in logs: %s", logs)
+	}
+	if !strings.Contains(logs, "status=400") {
+		t.Errorf("missing status=400 in logs: %s", logs)
+	}
+	if !strings.Contains(logs, "Unknown parameter") {
+		t.Errorf("missing body excerpt in logs: %s", logs)
+	}
+	if !strings.Contains(logs, "[redacted]") {
+		t.Errorf("excerpt must redact the API key: %s", logs)
+	}
+}
+
+func TestSchemaCompilation400DoesNotFallThrough(t *testing.T) {
+	var logBuf bytes.Buffer
+	var n atomic.Int32
+	var bodies []map[string]any
+	var mu sync.Mutex
+	c, _ := newTestClient(t, testLLMConfig(""), testAPIKey, testLog(&logBuf), func(w http.ResponseWriter, r *http.Request) {
+		body := decodeBody(t, r)
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		n.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"Invalid schema: unknown keyword $typo key=` + testAPIKey + `"}}`))
+	})
+	req := Request{Role: "review", User: "u", Schema: sampleOutSchema()}
+	got, _, err := CompleteJSON[sampleOut](context.Background(), c, req)
+	if err == nil {
+		t.Fatal("expected HTTP error for schema compilation 400")
+	}
+	var he *HTTPError
+	if !errors.As(err, &he) {
+		t.Fatalf("err %T %v, want *HTTPError", err, err)
+	}
+	if he.StatusCode != 400 {
+		t.Errorf("StatusCode = %d", he.StatusCode)
+	}
+	if got != (sampleOut{}) {
+		t.Errorf("CompleteJSON must return zero T on error, got %+v", got)
+	}
+	if n.Load() != 1 {
+		t.Errorf("calls = %d, want 1 (no fall through)", n.Load())
+	}
+	logs := logBuf.String()
+	if strings.Contains(logs, testAPIKey) {
+		t.Errorf("log leaked API key: %s", logs)
+	}
+	if !strings.Contains(logs, "llm structured-output schema rejected; not falling through") {
+		t.Errorf("missing schema-rejected Info log: %s", logs)
+	}
+	if !strings.Contains(logs, "tier=json_schema") {
+		t.Errorf("missing tier in logs: %s", logs)
+	}
+	if !strings.Contains(logs, "status=400") {
+		t.Errorf("missing status in logs: %s", logs)
+	}
+	if !strings.Contains(logs, "Invalid schema") {
+		t.Errorf("missing body excerpt in logs: %s", logs)
+	}
+	if !strings.Contains(logs, "[redacted]") {
+		t.Errorf("excerpt must redact the API key: %s", logs)
+	}
+	if strings.Contains(logs, "will not retry this tier") {
+		t.Errorf("must not memoize a schema compilation 400: %s", logs)
+	}
+
+	_, _, err = CompleteJSON[sampleOut](context.Background(), c, req)
+	if err == nil {
+		t.Fatal("second call expected HTTP error")
+	}
+	if n.Load() != 2 {
+		t.Errorf("second-call total = %d, want 2 (tier 1 not memoised as unsupported)", n.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 2 {
+		t.Fatalf("bodies = %d, want 2", len(bodies))
+	}
+	if _, ok := bodies[1]["response_format"]; !ok {
+		t.Fatal("second request skipped tier 1; schema 400 must not be memoised")
+	}
+}
+
+func TestFakeCompleteJSONRejectsMissingRequired(t *testing.T) {
+	f := NewFake(map[string]string{"review": `{"title":"only"}`})
+	got, _, err := CompleteJSON[sampleOut](context.Background(), f, Request{
+		Role: "review", User: "u", Schema: sampleOutSchema(),
+	})
+	if err == nil {
+		t.Fatal("expected schema error from Fake")
+	}
+	var se *SchemaError
+	if !errors.As(err, &se) {
+		t.Fatalf("err %T %v, want *SchemaError", err, err)
+	}
+	if got != (sampleOut{}) {
+		t.Errorf("CompleteJSON must return zero T on error, got %+v", got)
+	}
+}
+
+func TestFailedHTTPDoesNotIncrementUnknownCalls(t *testing.T) {
+	cfg := testLLMConfig("")
+	cfg.StructuredOutput = config.StructuredOutputNone
+	c, _ := newTestClient(t, cfg, "", nil, func(w http.ResponseWriter, r *http.Request) {
+		decodeBody(t, r)
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"nope"}`))
+	})
+	_, _, err := CompleteJSON[sampleOut](context.Background(), c, Request{
+		Role: "review", User: "u", Schema: sampleOutSchema(),
+	})
+	if err == nil {
+		t.Fatal("expected HTTP error")
+	}
+	sum := c.Usage()
+	if sum.UnknownCalls != 0 {
+		t.Errorf("UnknownCalls = %d, want 0", sum.UnknownCalls)
+	}
+	if sum.CompletionsByTier[TierExtract] != 0 {
+		t.Errorf("CompletionsByTier[extract] = %d, want 0 on failed call", sum.CompletionsByTier[TierExtract])
 	}
 }

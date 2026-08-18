@@ -35,6 +35,17 @@ func (f *Fake) Complete(ctx context.Context, req Request) (Response, error) {
 	if !ok {
 		return Response{}, fmt.Errorf("llm fake: no response for role %q", req.Role)
 	}
+	if req.Schema != nil {
+		extracted, err := ExtractJSON(text)
+		if err != nil {
+			return Response{}, err
+		}
+		if err := Validate(req.Schema.JSON, extracted); err != nil {
+			return Response{}, err
+		}
+		text = string(extracted)
+	}
+	f.usage.CompletionsByTier[TierExtract]++
 	return Response{Text: text, Model: "fake", Attempts: 1, Tier: TierExtract}, nil
 }
 

@@ -31,27 +31,33 @@ func stripThinkBlocks(s string) string {
 }
 
 func firstJSONValue(b []byte) (json.RawMessage, error) {
-	start := -1
-	for i, c := range b {
-		if c == '{' || c == '[' {
-			start = i
-			break
+	sawCandidate := false
+	for start := 0; start < len(b); start++ {
+		c := b[start]
+		if c != '{' && c != '[' {
+			continue
 		}
+		sawCandidate = true
+		n, err := scanBalanced(b[start:])
+		if err != nil {
+			// Prose and code snippets routinely contain a brace before the
+			// payload. Resume at the next candidate; fail only if none is
+			// both balanced and json.Valid.
+			continue
+		}
+		raw := bytes.TrimSpace(b[start : start+n])
+		if !json.Valid(raw) {
+			continue
+		}
+		out := make(json.RawMessage, len(raw))
+		copy(out, raw)
+		return out, nil
 	}
-	if start < 0 {
-		return nil, fmt.Errorf("llm: no JSON object or array in model output")
+	detail := "no JSON object or array in model output"
+	if sawCandidate {
+		detail = "truncated or invalid JSON"
 	}
-	n, err := scanBalanced(b[start:])
-	if err != nil {
-		return nil, err
-	}
-	raw := bytes.TrimSpace(b[start : start+n])
-	if !json.Valid(raw) {
-		return nil, fmt.Errorf("llm: extracted JSON is truncated or invalid")
-	}
-	out := make(json.RawMessage, len(raw))
-	copy(out, raw)
-	return out, nil
+	return nil, &SchemaError{Path: "$", Detail: detail}
 }
 
 func scanBalanced(b []byte) (int, error) {

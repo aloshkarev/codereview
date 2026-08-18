@@ -58,6 +58,11 @@ type Usage struct {
 	TotalTokens      int
 	Present          bool
 	UnknownCalls     int
+	// CompletionsByTier counts successful Complete calls that produced an
+	// accepted body, indexed by Tier (1=json_schema, 2=vllm_structured_outputs,
+	// 3=extract). T18/T22 can report an unconstrained review from index 3
+	// without parsing logs. Failed HTTP calls do not increment this.
+	CompletionsByTier [4]int
 }
 
 type Response struct {

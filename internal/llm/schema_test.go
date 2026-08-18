@@ -3,6 +3,7 @@ package llm
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -62,6 +63,21 @@ func TestValidateRejectsWrongType(t *testing.T) {
 	var se *SchemaError
 	if !errors.As(err, &se) {
 		t.Fatalf("error type %T (%v), want *SchemaError", err, err)
+	}
+}
+
+func TestValidateRejectsNestedArrayItemType(t *testing.T) {
+	raw := json.RawMessage(`{"title":"x","confidence":0.5,"evidence":[{"path":1,"snippet":"foo"}]}`)
+	err := Validate(sampleSchema().JSON, raw)
+	if err == nil {
+		t.Fatal("expected schema error")
+	}
+	var se *SchemaError
+	if !errors.As(err, &se) {
+		t.Fatalf("error type %T (%v), want *SchemaError", err, err)
+	}
+	if !strings.Contains(se.Path, "evidence") {
+		t.Errorf("Path = %q, want evidence in the path", se.Path)
 	}
 }
 
