@@ -1,0 +1,17 @@
+variables:
+  CGO_ENABLED: "1"
+
+stages:
+  - test
+
+lint:
+  stage: test
+  image: golang:1.26
+  script:
+    - make lint
+
+test:
+  stage: test
+  image: golang:1.26
+  script:
+    - make test

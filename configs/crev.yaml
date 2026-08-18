@@ -1,0 +1,199 @@
+# crev reference configuration.
+# Secrets are never stored here: gitlab.token_env and llm.api_key_env name
+# environment variables that hold the GitLab token and LLM API key.
+
+gitlab:
+  url: http://gitlab.local/
+  token_env: CREV_GITLAB_TOKEN
+  project: group/project
+  insecure_skip_verify: false
+  timeout: 30s
+
+llm:
+  # OpenAI-compatible endpoint served by a local vLLM instance.
+  base_url: http://127.0.0.1:8000/v1
+  api_key_env: CREV_LLM_API_KEY
+  timeout: 120s
+  structured_output: json_schema
+  max_retries: 2
+  roles:
+    triage:
+      model: Qwen2.5-Coder-14B-Instruct
+      temperature: 0.1
+      max_tokens: 1024
+      seed: 1
+    review:
+      model: Qwen2.5-Coder-14B-Instruct
+      temperature: 0.2
+      max_tokens: 4096
+      seed: 1
+    critic:
+      model: Qwen2.5-Coder-14B-Instruct
+      temperature: 0.1
+      max_tokens: 2048
+      seed: 1
+    summary:
+      model: Qwen2.5-Coder-14B-Instruct
+      temperature: 0.3
+      max_tokens: 2048
+      seed: 1
+
+# {{.Files}} is expanded by the analyzer runner into one argument per
+# changed file. Analyzers are optional: a missing binary is a skip, not a failure.
+analyzers:
+  - name: clang-tidy
+    command: clang-tidy
+    args: ["--quiet", "{{.Files}}"]
+    languages: ["c", "cpp"]
+    format: clang-tidy-text
+    timeout: 120s
+    optional: true
+    env: []
+    work_dir: ""
+  - name: clang-format
+    command: clang-format
+    args: ["--dry-run", "--Werror", "{{.Files}}"]
+    languages: ["c", "cpp"]
+    format: format-diff
+    timeout: 60s
+    optional: true
+    env: []
+    work_dir: ""
+  - name: cppcheck
+    command: cppcheck
+    args: ["--xml", "--enable=warning,style,performance,portability", "{{.Files}}"]
+    languages: ["c", "cpp"]
+    format: cppcheck-xml
+    timeout: 120s
+    optional: true
+    env: []
+    work_dir: ""
+  - name: clippy
+    command: cargo
+    args: ["clippy", "--message-format=json"]
+    languages: ["rust"]
+    format: clippy-json
+    timeout: 180s
+    optional: true
+    env: []
+    work_dir: ""
+  - name: rustfmt
+    command: rustfmt
+    args: ["--check", "--emit", "stdout", "{{.Files}}"]
+    languages: ["rust"]
+    format: format-diff
+    timeout: 60s
+    optional: true
+    env: []
+    work_dir: ""
+  - name: go-vet
+    command: go
+    args: ["vet", "{{.Files}}"]
+    languages: ["go"]
+    format: govet-text
+    timeout: 60s
+    optional: true
+    env: []
+    work_dir: ""
+  - name: staticcheck
+    command: staticcheck
+    args: ["-f=json", "{{.Files}}"]
+    languages: ["go"]
+    format: staticcheck-json
+    timeout: 120s
+    optional: true
+    env: []
+    work_dir: ""
+  - name: golangci-lint
+    command: golangci-lint
+    args: ["run", "--out-format=json", "{{.Files}}"]
+    languages: ["go"]
+    format: golangci-lint-json
+    timeout: 180s
+    optional: true
+    env: []
+    work_dir: ""
+  - name: ruff
+    command: ruff
+    args: ["check", "--output-format=json", "{{.Files}}"]
+    languages: ["python"]
+    format: ruff-json
+    timeout: 60s
+    optional: true
+    env: []
+    work_dir: ""
+  - name: mypy
+    command: mypy
+    args: ["--output=json", "{{.Files}}"]
+    languages: ["python"]
+    format: mypy-json
+    timeout: 120s
+    optional: true
+    env: []
+    work_dir: ""
+  - name: semgrep
+    command: semgrep
+    args: ["scan", "--sarif", "--quiet", "{{.Files}}"]
+    languages: ["c", "cpp", "rust", "go", "python"]
+    format: sarif
+    timeout: 180s
+    optional: true
+    env: []
+    work_dir: ""
+
+context:
+  max_tokens: 6000
+  providers:
+    - type: builtin
+      name: treesitter
+      command: ""
+      args: []
+      cwd: ""
+      tools: []
+      timeout: 30s
+      enabled: true
+    - type: mcp
+      name: codecortex
+      command: cortex
+      args: ["mcp", "start"]
+      cwd: ""
+      tools: ["get_patch_context", "get_api_contract", "get_impact_graph", "get_test_context"]
+      timeout: 60s
+      enabled: false
+
+review:
+  max_findings_per_file: 5
+  max_findings_total: 25
+  min_confidence: 0.6
+  fail_on: critical
+  passes:
+    - correctness
+    - concurrency
+    - memory
+    - error_handling
+    - security
+    - api_contract
+    - resource
+    - performance
+  critic_enabled: true
+  max_files_reviewed: 50
+  max_hunk_lines: 400
+
+publish:
+  inline: true
+  summary: true
+  commit_status: true
+  dry_run: false
+  artifacts:
+    dir: "."
+    codequality: gl-code-quality-report.json
+    sast: gl-crev-sast-report.json
+    markdown: crev-report.md
+    sast_schema_version: "15.2.1"
+
+store:
+  path: .crev/state.db
+
+log:
+  level: info
+  format: text
