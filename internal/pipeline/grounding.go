@@ -16,8 +16,14 @@ import (
 // minSnippetRunes is the shortest quote that counts as grounding.
 // Below this, a character taken from the cited line would pass. Six
 // matches the critic's evidence-bearing floor so a keep cannot rest
-// on a shorter quote than a usable refute.
+// on a shorter quote than a usable refute. A complete call opening
+// (identifier of minCallIdentRunes plus "(") is the only exception.
 const minSnippetRunes = 6
+
+// minCallIdentRunes is the shortest callee name that may ground
+// below minSnippetRunes. Four letters covers eval/exec/open/gets
+// and rejects i(/fn(/abs(.
+const minCallIdentRunes = 4
 
 // criticReasonRuneCap bounds stored critic text so a refute is
 // debuggable without dumping hunks or secrets.
@@ -302,15 +308,12 @@ func spanMatches(snippet, cited string, allowRedacted bool) bool {
 	ci := prepareSnippet(cited)
 	snN := model.NormalizeCode(sn)
 	ciN := model.NormalizeCode(ci)
-	if utf8.RuneCountInString(snN) < minSnippetRunes {
-		return false
-	}
-	if tokenBoundedContains(ciN, snN) {
+	if snippetLongEnough(snN) && tokenBoundedContains(ciN, snN) {
 		return true
 	}
 	snC := compactCode(snN)
 	ciC := compactCode(ciN)
-	if utf8.RuneCountInString(snC) >= minSnippetRunes && tokenBoundedContains(ciC, snC) {
+	if snippetLongEnough(snC) && tokenBoundedContains(ciC, snC) {
 		return true
 	}
 	if allowRedacted && strings.Contains(snN, "***") {
@@ -577,6 +580,38 @@ func tokenBoundaryAt(s string, start, end int) bool {
 		last, _ := utf8.DecodeLastRuneInString(s[:end])
 		right, _ := utf8.DecodeRuneInString(s[end:])
 		if isIdentRune(last) && isIdentRune(right) {
+			return false
+		}
+	}
+	return true
+}
+
+func snippetLongEnough(s string) bool {
+	n := utf8.RuneCountInString(s)
+	if n >= minSnippetRunes {
+		return true
+	}
+	return isCallOpening(s)
+}
+
+// isCallOpening reports a complete callee plus "(" and nothing else.
+// It is the only below-floor quote that is not a fragment: eval(, exec(,
+// open(, gets(. A lone identifier, i(, or a suffix of a longer name
+// does not qualify (token-boundary is applied by the caller).
+func isCallOpening(s string) bool {
+	if !strings.HasSuffix(s, "(") {
+		return false
+	}
+	ident := s[:len(s)-len("(")]
+	rs := []rune(ident)
+	if len(rs) < minCallIdentRunes {
+		return false
+	}
+	if !unicode.IsLetter(rs[0]) && rs[0] != '_' {
+		return false
+	}
+	for _, r := range rs[1:] {
+		if !isIdentRune(r) {
 			return false
 		}
 	}

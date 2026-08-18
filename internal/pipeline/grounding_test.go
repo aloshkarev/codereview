@@ -427,8 +427,99 @@ func TestGroundingAcceptsShortestLegitimateSpan(t *testing.T) {
 	if !spanMatches("free(p)", "free(p);", false) {
 		t.Fatal("free(p) must match")
 	}
-	if spanMatches("eval(", "eval(user)", false) {
-		t.Fatal("eval( is 5 runes and must stay below the floor")
+}
+
+func TestGroundingAcceptsShortCallOpening(t *testing.T) {
+	for _, tc := range []struct{ snip, cited string }{
+		{"eval(", "result = eval(user_input)"},
+		{"exec(", "exec(compiled, globals())"},
+		{"open(", "f = open(path, \"w\")"},
+		{"gets(", "gets(buf);"},
+	} {
+		if !spanMatches(tc.snip, tc.cited, false) {
+			t.Errorf("%q did not match cited %q", tc.snip, tc.cited)
+		}
+	}
+	if spanMatches("eval(", "xs[i] = 0", false) {
+		t.Fatal("eval( must not match a line that has no such call")
+	}
+	if spanMatches("eval(", "myeval(user)", false) {
+		t.Fatal("eval( must not match inside a longer identifier")
+	}
+	if spanMatches("eval", "eval(user_input)", false) {
+		t.Fatal("bare identifier eval is a fragment, not a call opening")
+	}
+	if spanMatches("abs(", "n = abs(x)", false) {
+		t.Fatal("abs( is a 3-letter callee and must stay below the call-opening bar")
+	}
+	if spanMatches("i(", "i(xs)", false) {
+		t.Fatal("i( is a one-letter callee and must not ground")
+	}
+}
+
+func TestGroundingCallOpeningOnAddedLine(t *testing.T) {
+	src := "def run(src):\n    return eval(src)\n"
+	files := memFiles{"app.py": src}
+	cs := &model.ChangeSet{Files: []model.FileChange{{
+		NewPath:  "app.py",
+		OldPath:  "app.py",
+		Language: model.LangPython,
+		Hunks: []model.Hunk{{
+			Lines: []model.Line{{Kind: model.LineAdded, NewLine: 2, Text: "    return eval(src)"}},
+		}},
+	}}}
+	f := model.Finding{
+		RuleID:     "crev.security.eval",
+		Category:   "security",
+		Title:      "eval of attacker input",
+		Path:       "app.py",
+		Line:       2,
+		EndLine:    2,
+		Confidence: 0.9,
+		Severity:   model.SeverityBlocker,
+		Origin:     model.OriginLLM,
+		Evidence:   []model.EvidenceSpan{{Path: "app.py", StartLine: 2, EndLine: 2, Snippet: "eval("}},
+	}
+	got := CheckGrounding(f, files, cs, securityReq())
+	if !got.Grounded {
+		t.Fatalf("eval( on the added line rejected, reasons = %v", got.Reasons)
+	}
+	f.Evidence[0].StartLine = 1
+	f.Evidence[0].EndLine = 1
+	got = CheckGrounding(f, files, cs, securityReq())
+	if got.Grounded {
+		t.Fatal("eval( cited at a line without the call was grounded")
+	}
+	if !hasReason(got.Reasons, ReasonSpanMismatch) {
+		t.Errorf("reasons = %v, want span_mismatch", got.Reasons)
+	}
+}
+
+func TestTooLenientProbesStillRejected(t *testing.T) {
+	cited := wipeL5
+	for _, sn := range []string{"0", "i", "=", "{", "=0", "s[i]", "***", "db.Query(q)***"} {
+		if spanMatches(sn, cited, true) {
+			t.Errorf("too-lenient snippet %q matched the wipe line", sn)
+		}
+	}
+	src := "package p\n\nq := req.FormValue(\"q\")\n_, _ = db.Query(q)\n"
+	files := memFiles{"db.go": src}
+	cs := &model.ChangeSet{Files: []model.FileChange{{
+		NewPath: "db.go", OldPath: "db.go", Language: model.LangGo,
+		Hunks: []model.Hunk{{Lines: []model.Line{
+			{Kind: model.LineAdded, NewLine: 4, Text: "_, _ = db.Query(q)"},
+		}}},
+	}}}
+	for _, sn := range []string{"***", "db.Query(q)***"} {
+		f := model.Finding{
+			RuleID: "crev.security.sql-injection", Category: "security",
+			Path: "db.go", Line: 4, EndLine: 4, Origin: model.OriginLLM,
+			Evidence: []model.EvidenceSpan{{Path: "db.go", StartLine: 4, EndLine: 4, Snippet: sn}},
+		}
+		got := CheckGrounding(f, files, cs, securityReq())
+		if got.Grounded {
+			t.Errorf("wildcard %q grounded", sn)
+		}
 	}
 }
 
