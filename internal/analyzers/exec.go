@@ -125,7 +125,10 @@ func (a *commandAnalyzer) execute(ctx context.Context, path string, args []strin
 	if stdout.exceeded {
 		return nil, stderr.bytes(), fmt.Errorf("analyzer %s: stdout exceeded %d-byte cap", a.cfg.Name, stdoutCap)
 	}
-	if runCtx.Err() != nil {
+	// A run that completed successfully counts as success even when the deadline
+	// expired while its exit status was being collected. Reporting a timeout
+	// there would discard findings the analyzer had already written.
+	if runErr != nil && runCtx.Err() != nil {
 		return nil, stderr.bytes(), fmt.Errorf("analyzer %s: %w", a.cfg.Name, runCtx.Err())
 	}
 	if runErr != nil {
