@@ -49,6 +49,10 @@ type PassRecord struct {
 	Tier             llm.Tier         `json:"tier,omitempty"`
 	ContextFreshness revctx.Freshness `json:"context_freshness"`
 	Reason           string           `json:"reason,omitempty"`
+	// DroppedFindings counts model findings skipped because severity
+	// was not a documented rank. It is not a T12 budget drop. A
+	// non-zero count means the pass is not a clean empty review.
+	DroppedFindings int `json:"dropped_findings,omitempty"`
 }
 
 // ReviewRun is the complete per-run record: every planned pass, every

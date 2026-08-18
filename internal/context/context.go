@@ -104,7 +104,7 @@ func (m *multi) Fetch(ctx gocontext.Context, req Request) (Pack, error) {
 		if succeeded == 1 {
 			out.Freshness = pack.Freshness
 		} else {
-			out.Freshness = worseFreshness(out.Freshness, pack.Freshness)
+			out.Freshness = WorseFreshness(out.Freshness, pack.Freshness)
 		}
 	}
 	if succeeded == 0 {
@@ -136,7 +136,11 @@ func (m *multi) Close() error {
 	return first
 }
 
-func worseFreshness(a, b Freshness) Freshness {
+// WorseFreshness returns the more pessimistic of two labels.
+// Rank, worst to best: unknown, stale, partial, fresh. Empty and
+// unrecognised tokens rank as unknown so a mixed fetch cannot look
+// fresher than its weakest source.
+func WorseFreshness(a, b Freshness) Freshness {
 	if freshnessRank(a) >= freshnessRank(b) {
 		return a
 	}

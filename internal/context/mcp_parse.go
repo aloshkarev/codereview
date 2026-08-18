@@ -27,7 +27,7 @@ func packFromToolResult(res *mcp.CallToolResult) ([]Item, Freshness, []string) {
 				freshness = fresh
 				foundFreshness = true
 			} else {
-				freshness = worseFreshness(freshness, fresh)
+				freshness = WorseFreshness(freshness, fresh)
 			}
 		}
 		notes = append(notes, noted...)
@@ -133,7 +133,7 @@ func freshnessFrom(v any) (Freshness, bool) {
 						acc = f
 						found = true
 					} else {
-						acc = worseFreshness(acc, f)
+						acc = WorseFreshness(acc, f)
 					}
 				}
 			}

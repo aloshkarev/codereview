@@ -148,16 +148,28 @@ func (r *Review) Run(ctx context.Context, st *State) error {
 	}
 	note := fmt.Sprintf("review: %d of %d planned passes completed (%d failed, %d dropped)",
 		completed, len(jobs), failed, len(dropped))
+	notes := []string{note}
+	for _, rec := range records {
+		if rec.Outcome == OutcomeOK || rec.Outcome == OutcomeDropped {
+			continue
+		}
+		if rec.Reason == "" {
+			continue
+		}
+		// Reason is already capped; it never contains prompt or completion text.
+		notes = append(notes, fmt.Sprintf("review pass %s %s %s: %s",
+			rec.Pass.Ref.Path, rec.Pass.Class, rec.Outcome, rec.Reason))
+	}
 	run := &ReviewRun{
 		Records:  records,
 		Dropped:  dropped,
 		Degraded: degraded,
-		Notes:    []string{note},
+		Notes:    notes,
 		Usage:    usage,
 	}
 	st.LLM = findings
 	st.ReviewRun = run
-	st.Notes = append(st.Notes, note)
+	st.Notes = append(st.Notes, notes...)
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("review: %w", err)
 	}
@@ -227,7 +239,7 @@ func (r *Review) hunkContext(ctx context.Context, st *State, hp HunkPlan) revctx
 		})
 		if err != nil {
 			out.Notes = append(out.Notes, err.Error())
-			out.Freshness = worseFresh(out.Freshness, revctx.FreshnessUnknown)
+			out.Freshness = revctx.WorseFreshness(out.Freshness, revctx.FreshnessUnknown)
 			continue
 		}
 		out.Items = append(out.Items, pack.Items...)
@@ -235,35 +247,13 @@ func (r *Review) hunkContext(ctx context.Context, st *State, hp HunkPlan) revctx
 		if i == 0 && out.Freshness == "" {
 			out.Freshness = pack.Freshness
 		} else {
-			out.Freshness = worseFresh(out.Freshness, pack.Freshness)
+			out.Freshness = revctx.WorseFreshness(out.Freshness, pack.Freshness)
 		}
 	}
 	if out.Freshness == "" {
 		out.Freshness = revctx.FreshnessUnknown
 	}
 	return out
-}
-
-func worseFresh(a, b revctx.Freshness) revctx.Freshness {
-	if freshnessRank(a) >= freshnessRank(b) {
-		return a
-	}
-	return b
-}
-
-func freshnessRank(f revctx.Freshness) int {
-	switch f {
-	case revctx.FreshnessFresh:
-		return 0
-	case revctx.FreshnessPartial:
-		return 1
-	case revctx.FreshnessStale:
-		return 2
-	case revctx.FreshnessUnknown:
-		return 3
-	default:
-		return 3
-	}
 }
 
 func hunkByRef(cs *model.ChangeSet, ref HunkRef) (model.Hunk, bool) {
@@ -308,12 +298,20 @@ func (r *Review) runJobs(ctx context.Context, jobs []reviewJob) []passResult {
 			}()
 			select {
 			case <-ctx.Done():
+				out := OutcomeError
+				if classified, ok := classifyContextErr(ctx.Err()); ok {
+					out = classified
+				}
+				reason := "context done"
+				if ctx.Err() != nil {
+					reason = ctx.Err().Error()
+				}
 				results[job.idx] = passResult{rec: PassRecord{
 					Pass:             job.pass,
-					Outcome:          OutcomeCancelled,
+					Outcome:          out,
 					Ran:              true,
 					ContextFreshness: job.fresh,
-					Reason:           capReason(ctx.Err().Error()),
+					Reason:           capReason(reason),
 				}}
 				return
 			case sem <- struct{}{}:
@@ -391,8 +389,16 @@ func (r *Review) runPass(ctx context.Context, job reviewJob) ([]model.Finding, P
 		rec.Reason = capReason(err.Error())
 		return nil, rec
 	}
-	findings := mapPackFindings(job, out, resp)
+	findings, dropped := mapPackFindings(job, out, resp)
 	rec.Findings = len(findings)
+	rec.DroppedFindings = dropped
+	if dropped > 0 {
+		// Illegal severity is a schema-enum miss. Keep mapped findings;
+		// do not call the pass ok or it looks like a clean empty review.
+		rec.Outcome = OutcomeSchemaInvalid
+		rec.Reason = capReason(fmt.Sprintf("severity unparsed, %d finding(s) dropped", dropped))
+		return findings, rec
+	}
 	rec.Outcome = OutcomeOK
 	return findings, rec
 }
@@ -451,15 +457,25 @@ func splitEnclosing(p revctx.Pack, path string) (string, revctx.Pack) {
 	return enclosing, rest
 }
 
-func classifyPassErr(parent context.Context, err error) PassOutcome {
-	if parent.Err() != nil && errors.Is(parent.Err(), context.Canceled) {
-		return OutcomeCancelled
+func classifyContextErr(err error) (PassOutcome, bool) {
+	if err == nil {
+		return "", false
 	}
 	if errors.Is(err, context.Canceled) {
-		return OutcomeCancelled
+		return OutcomeCancelled, true
 	}
-	if errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil {
-		return OutcomeTimeout
+	if errors.Is(err, context.DeadlineExceeded) {
+		return OutcomeTimeout, true
+	}
+	return "", false
+}
+
+func classifyPassErr(parent context.Context, err error) PassOutcome {
+	if out, ok := classifyContextErr(parent.Err()); ok {
+		return out
+	}
+	if out, ok := classifyContextErr(err); ok {
+		return out
 	}
 	var se *llm.SchemaError
 	if errors.As(err, &se) {
@@ -479,15 +495,19 @@ func classifyPassErr(parent context.Context, err error) PassOutcome {
 	return OutcomeError
 }
 
-func mapPackFindings(job reviewJob, out packAnswer, resp llm.Response) []model.Finding {
+func mapPackFindings(job reviewJob, out packAnswer, resp llm.Response) ([]model.Finding, int) {
 	fresh := string(job.fresh)
 	if fresh == "" {
 		fresh = string(revctx.FreshnessUnknown)
 	}
 	outF := make([]model.Finding, 0, len(out.Findings))
+	dropped := 0
 	for _, pf := range out.Findings {
 		sev, err := model.ParseSeverity(pf.Severity)
 		if err != nil {
+			// Unknown tokens are not a rank. Coercing to info fabricates
+			// a floor; coercing to the pack cap can inflate garbage.
+			dropped++
 			continue
 		}
 		if job.pack != nil && sev.Rank() > job.pack.SeverityCap.Rank() {
@@ -520,7 +540,7 @@ func mapPackFindings(job reviewJob, out packAnswer, resp llm.Response) []model.F
 			ContextFreshness: fresh,
 		})
 	}
-	return outF
+	return outF, dropped
 }
 
 func gatherResults(results []passResult) ([]PassRecord, []model.Finding) {
