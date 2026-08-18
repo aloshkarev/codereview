@@ -80,13 +80,21 @@ func parseUnified(diff string) ([]model.FileChange, error) {
 		case strings.HasPrefix(line, "rename from "):
 			if cur != nil {
 				cur.Kind = model.ChangeRenamed
-				cur.OldPath = strings.TrimPrefix(line, "rename from ")
+				p, err := unquotePath(strings.TrimPrefix(line, "rename from "))
+				if err != nil {
+					return nil, fmt.Errorf("unquote rename from path: %w", err)
+				}
+				cur.OldPath = p
 			}
 			i++
 		case strings.HasPrefix(line, "rename to "):
 			if cur != nil {
 				cur.Kind = model.ChangeRenamed
-				cur.NewPath = strings.TrimPrefix(line, "rename to ")
+				p, err := unquotePath(strings.TrimPrefix(line, "rename to "))
+				if err != nil {
+					return nil, fmt.Errorf("unquote rename to path: %w", err)
+				}
+				cur.NewPath = p
 			}
 			i++
 		case strings.HasPrefix(line, "Binary files ") && strings.HasSuffix(line, " differ"):
@@ -96,14 +104,22 @@ func parseUnified(diff string) ([]model.FileChange, error) {
 			i++
 		case strings.HasPrefix(line, "--- "):
 			if cur != nil {
-				if p := fileHeaderPath(line[len("--- "):]); p != "" {
+				p, err := fileHeaderPath(line[len("--- "):])
+				if err != nil {
+					return nil, err
+				}
+				if p != "" {
 					cur.OldPath = p
 				}
 			}
 			i++
 		case strings.HasPrefix(line, "+++ "):
 			if cur != nil {
-				if p := fileHeaderPath(line[len("+++ "):]); p != "" {
+				p, err := fileHeaderPath(line[len("+++ "):])
+				if err != nil {
+					return nil, err
+				}
+				if p != "" {
 					cur.NewPath = p
 				}
 			}
@@ -136,6 +152,14 @@ func detectFileLanguage(fc model.FileChange) model.Language {
 
 func parseGitPaths(line string) (oldPath, newPath string, err error) {
 	rest := strings.TrimPrefix(line, "diff --git ")
+	oldPath, newPath, ok, err := parseGitPathTokens(rest)
+	if err != nil {
+		return "", "", fmt.Errorf("malformed diff --git line: %s: %w", line, err)
+	}
+	if ok {
+		return oldPath, newPath, nil
+	}
+	// Unquoted paths may contain spaces; git separates them with " b/".
 	const sep = " b/"
 	i := strings.Index(rest, sep)
 	if !strings.HasPrefix(rest, "a/") || i < 0 {
@@ -144,17 +168,156 @@ func parseGitPaths(line string) (oldPath, newPath string, err error) {
 	return rest[len("a/"):i], rest[i+len(sep):], nil
 }
 
-func fileHeaderPath(s string) string {
+func parseGitPathTokens(rest string) (oldPath, newPath string, ok bool, err error) {
+	oldQuoted := quotedToken(strings.TrimLeft(rest, " "))
+	oldTok, rest, err := nextPathToken(rest)
+	if err != nil {
+		if oldQuoted {
+			return "", "", false, err
+		}
+		return "", "", false, nil
+	}
+	newQuoted := quotedToken(strings.TrimLeft(rest, " "))
+	newTok, _, err := nextPathToken(rest)
+	if err != nil {
+		if oldQuoted || newQuoted {
+			return "", "", false, err
+		}
+		return "", "", false, nil
+	}
+	oldPath, err = gitPathFromToken(oldTok, "a/")
+	if err != nil {
+		if quotedToken(oldTok) {
+			return "", "", false, err
+		}
+		return "", "", false, nil
+	}
+	newPath, err = gitPathFromToken(newTok, "b/")
+	if err != nil {
+		if quotedToken(oldTok) || quotedToken(newTok) {
+			return "", "", false, err
+		}
+		return "", "", false, nil
+	}
+	return oldPath, newPath, true, nil
+}
+
+func quotedToken(tok string) bool {
+	return strings.HasPrefix(tok, `"`)
+}
+
+func nextPathToken(s string) (token, rest string, err error) {
+	s = strings.TrimLeft(s, " ")
+	if s == "" {
+		return "", "", fmt.Errorf("missing path token")
+	}
+	if s[0] != '"' {
+		i := strings.IndexByte(s, ' ')
+		if i < 0 {
+			return s, "", nil
+		}
+		return s[:i], s[i:], nil
+	}
+	escaped := false
+	for i := 1; i < len(s); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if s[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if s[i] == '"' {
+			return s[:i+1], s[i+1:], nil
+		}
+	}
+	return "", "", fmt.Errorf("unterminated quoted path %s", s)
+}
+
+func gitPathFromToken(tok, prefix string) (string, error) {
+	p, err := unquotePath(tok)
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(p, prefix) {
+		return "", fmt.Errorf("git path %q is missing %s prefix", p, prefix)
+	}
+	return p[len(prefix):], nil
+}
+
+func fileHeaderPath(s string) (string, error) {
 	if i := strings.IndexByte(s, '\t'); i >= 0 {
 		s = s[:i]
 	}
+	s, err := unquotePath(s)
+	if err != nil {
+		return "", fmt.Errorf("unquote file header path: %w", err)
+	}
 	if s == "/dev/null" {
-		return ""
+		return "", nil
 	}
 	if strings.HasPrefix(s, "a/") || strings.HasPrefix(s, "b/") {
-		return s[2:]
+		return s[2:], nil
 	}
-	return s
+	return s, nil
+}
+
+// unquotePath decodes a git C-style quoted path.
+// strconv.Unquote is not usable here: it follows Go string-literal rules,
+// which reject git's three-digit octal escapes for bytes above 0x7F and
+// interpret \NNN as a rune rather than a raw byte. Git emits a UTF-8
+// filename as a sequence of \NNN octal bytes; those must be collected
+// into a byte slice and only then turned into a string.
+func unquotePath(s string) (string, error) {
+	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
+		return s, nil
+	}
+	inner := s[1 : len(s)-1]
+	out := make([]byte, 0, len(inner))
+	for i := 0; i < len(inner); i++ {
+		if inner[i] != '\\' {
+			out = append(out, inner[i])
+			continue
+		}
+		if i+1 >= len(inner) {
+			return "", fmt.Errorf("malformed escape in quoted path %s: truncated escape \\", s)
+		}
+		i++
+		switch inner[i] {
+		case '\\':
+			out = append(out, '\\')
+		case '"':
+			out = append(out, '"')
+		case 't':
+			out = append(out, '\t')
+		case 'n':
+			out = append(out, '\n')
+		case 'r':
+			out = append(out, '\r')
+		case 'f':
+			out = append(out, '\f')
+		case 'v':
+			out = append(out, '\v')
+		case 'b':
+			out = append(out, '\b')
+		case 'a':
+			out = append(out, '\a')
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			if i+2 >= len(inner) {
+				return "", fmt.Errorf("malformed escape in quoted path %s: truncated octal escape \\%s", s, inner[i:])
+			}
+			d1, d2, d3 := inner[i], inner[i+1], inner[i+2]
+			if d2 < '0' || d2 > '7' || d3 < '0' || d3 > '7' {
+				return "", fmt.Errorf("malformed escape in quoted path %s: malformed octal escape \\%c%c%c", s, d1, d2, d3)
+			}
+			out = append(out, (d1-'0')<<6|(d2-'0')<<3|(d3-'0'))
+			i += 2
+		default:
+			return "", fmt.Errorf("malformed escape in quoted path %s: unknown escape \\%c", s, inner[i])
+		}
+	}
+	return string(out), nil
 }
 
 func parseOneHunk(lines []string, i int) (model.Hunk, int, error) {
