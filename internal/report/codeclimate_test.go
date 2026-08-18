@@ -179,6 +179,29 @@ func TestCodeClimateZeroLineRendersBeginOne(t *testing.T) {
 	}
 }
 
+func TestCodeClimateEmptyRuleIDReturnsError(t *testing.T) {
+	r := &Report{Findings: []model.Finding{
+		testFinding("ok", "a.go", "kept", model.SeverityInfo, 1),
+		{
+			Path:     "src/app.go",
+			Title:    "missing rule",
+			Severity: model.SeverityMinor,
+			Line:     4,
+		},
+	}}
+	_, err := CodeClimate(r)
+	if err == nil {
+		t.Fatal("CodeClimate with empty RuleID: want error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "1") {
+		t.Errorf("error %q must name finding index 1", msg)
+	}
+	if !strings.Contains(msg, "src/app.go") {
+		t.Errorf("error %q must name Path src/app.go", msg)
+	}
+}
+
 func TestCodeClimateFingerprintFallbackWhenEmpty(t *testing.T) {
 	f := testFinding("r", "a.go", "title", model.SeverityInfo, 1)
 	f.Fingerprint = ""

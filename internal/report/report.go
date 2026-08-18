@@ -70,6 +70,22 @@ func marshalJSON(v any) ([]byte, error) {
 	return b, nil
 }
 
+func findingsOf(r *Report) []model.Finding {
+	if r == nil {
+		return nil
+	}
+	return r.Findings
+}
+
+func requireNonEmptyRuleIDs(findings []model.Finding) error {
+	for i, f := range findings {
+		if f.RuleID == "" {
+			return fmt.Errorf("finding %d path %q: empty RuleID", i, f.Path)
+		}
+	}
+	return nil
+}
+
 func repoRelPath(p string) string {
 	p = filepath.ToSlash(strings.TrimSpace(p))
 	p = path.Clean(p)

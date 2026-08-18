@@ -81,6 +81,67 @@ func TestMarkdownEscapesPipesInTableCells(t *testing.T) {
 	}
 }
 
+func TestMarkdownEmptyRuleIDStillRenders(t *testing.T) {
+	doc := Markdown(&Report{
+		ToolVersion: "v",
+		Findings: []model.Finding{
+			{
+				Path:     "src/app.go",
+				Title:    "missing rule",
+				Severity: model.SeverityInfo,
+				Line:     3,
+			},
+		},
+	})
+	if !strings.Contains(doc, "src/app.go") {
+		t.Fatal("Markdown dropped the finding after empty RuleID")
+	}
+	if !strings.Contains(doc, "missing rule") {
+		t.Fatal("Markdown dropped the title after empty RuleID")
+	}
+	if !strings.Contains(doc, "| src/app.go | 3 |  | missing rule |") {
+		t.Errorf("want empty Rule column, got:\n%s", doc)
+	}
+}
+
+func TestMarkdownNeutralisesNewlinesInTableCells(t *testing.T) {
+	r := &Report{
+		ToolVersion: "v",
+		Findings: []model.Finding{
+			testFinding("n", "a.go", "line1\nline2", model.SeverityInfo, 1),
+			testFinding("r", "b.go", "crlf1\r\ncrlf2", model.SeverityInfo, 2),
+		},
+	}
+	doc := Markdown(r)
+	if strings.Contains(doc, "line1\nline2") {
+		t.Error("LF in title leaked into markdown")
+	}
+	if strings.Contains(doc, "crlf1\r\ncrlf2") || strings.Contains(doc, "crlf1\ncrlf2") {
+		t.Error("CRLF in title leaked into markdown")
+	}
+	if !strings.Contains(doc, "line1 line2") {
+		t.Error("want LF in title replaced with a single space")
+	}
+	if !strings.Contains(doc, "crlf1 crlf2") {
+		t.Error("want CRLF in title replaced with a single space")
+	}
+}
+
+func TestMarkdownZeroLineRendersOne(t *testing.T) {
+	doc := Markdown(&Report{
+		ToolVersion: "v",
+		Findings: []model.Finding{
+			testFinding("r", "a.go", "t", model.SeverityInfo, 0),
+		},
+	})
+	if strings.Contains(doc, "| a.go | 0 |") {
+		t.Error("zero Line rendered as 0, want the same remap to 1 as the JSON renderers")
+	}
+	if !strings.Contains(doc, "| a.go | 1 |") {
+		t.Errorf("want Line remapped to 1, got:\n%s", doc)
+	}
+}
+
 func TestMarkdownZeroFindingsHasNoFindingsLineAndMarker(t *testing.T) {
 	doc := Markdown(&Report{ToolVersion: "crev-test"})
 	first, _, _ := strings.Cut(doc, "\n")

@@ -40,7 +40,7 @@ func Markdown(r *Report) string {
 			fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n",
 				escapeCell(string(f.Severity)),
 				escapeCell(f.Path),
-				escapeCell(strconv.Itoa(f.Line)),
+				escapeCell(strconv.Itoa(positiveLine(f.Line))),
 				escapeCell(f.RuleID),
 				escapeCell(f.Title),
 			)
@@ -75,6 +75,10 @@ func severityCountsLine(findings []model.Finding) string {
 }
 
 func escapeCell(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.Join(strings.Fields(s), " ")
 	return strings.ReplaceAll(s, "|", `\|`)
 }
 

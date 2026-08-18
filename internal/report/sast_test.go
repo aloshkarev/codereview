@@ -5,12 +5,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"gitlab.local/tools/codereview/internal/model"
 	"gitlab.local/tools/codereview/internal/version"
 )
+
+var sastGeneratedAt = time.Date(2026, 8, 18, 12, 0, 0, 0, time.UTC)
 
 var uuidShape = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
@@ -64,14 +68,86 @@ type decodedLocation struct {
 }
 
 func TestSASTEmptySchemaVersionReturnsError(t *testing.T) {
-	_, err := SAST(&Report{}, "")
+	_, err := SAST(&Report{GeneratedAt: sastGeneratedAt}, "")
 	if err == nil {
 		t.Fatal("SAST with empty schema version: want error")
 	}
 }
 
+func TestSASTSchemaVersionShape(t *testing.T) {
+	r := &Report{GeneratedAt: sastGeneratedAt}
+	cases := []struct {
+		version string
+		wantErr bool
+	}{
+		{"15.2", true},
+		{"v15.2.1", true},
+		{"15.2.1", false},
+	}
+	for _, tc := range cases {
+		_, err := SAST(r, tc.version)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("SAST schema version %q: want error", tc.version)
+				continue
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, tc.version) {
+				t.Errorf("error %q must name the value %q", msg, tc.version)
+			}
+			if !strings.Contains(msg, "^[0-9]+\\.[0-9]+\\.[0-9]+$") {
+				t.Errorf("error %q must name expected shape ^[0-9]+\\.[0-9]+\\.[0-9]+$", msg)
+			}
+		} else if err != nil {
+			t.Errorf("SAST schema version %q: %v", tc.version, err)
+		}
+	}
+}
+
+func TestSASTZeroGeneratedAtReturnsError(t *testing.T) {
+	_, err := SAST(&Report{}, "15.2.1")
+	if err == nil {
+		t.Fatal("SAST with zero GeneratedAt: want error")
+	}
+}
+
+func TestSASTEmptyRuleIDReturnsError(t *testing.T) {
+	_, err := SAST(&Report{
+		GeneratedAt: sastGeneratedAt,
+		Findings: []model.Finding{
+			{
+				Path:     "cmd/crev/main.go",
+				Title:    "missing rule",
+				Severity: model.SeverityInfo,
+				Line:     2,
+			},
+		},
+	}, "15.2.1")
+	if err == nil {
+		t.Fatal("SAST with empty RuleID: want error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "0") {
+		t.Errorf("error %q must name finding index 0", msg)
+	}
+	if !strings.Contains(msg, "cmd/crev/main.go") {
+		t.Errorf("error %q must name Path cmd/crev/main.go", msg)
+	}
+}
+
+func TestSASTDescriptionTruncatedAtSchemaMaximum(t *testing.T) {
+	const maxRunes = 1048576
+	f := testFinding("r", "a.go", "t", model.SeverityInfo, 1)
+	f.Description = strings.Repeat("x", maxRunes+1)
+	doc := mustSAST(t, &Report{GeneratedAt: sastGeneratedAt, Findings: []model.Finding{f}}, "15.2.1")
+	got := utf8.RuneCountInString(doc.Vulnerabilities[0].Description)
+	if got != maxRunes {
+		t.Errorf("description runes = %d, want %d", got, maxRunes)
+	}
+}
+
 func TestSASTVersionEqualsPassedSchema(t *testing.T) {
-	doc := mustSAST(t, &Report{}, "15.2.1")
+	doc := mustSAST(t, &Report{GeneratedAt: sastGeneratedAt}, "15.2.1")
 	if doc.Version != "15.2.1" {
 		t.Errorf("version = %q, want 15.2.1", doc.Version)
 	}
@@ -118,7 +194,7 @@ func TestSASTVulnerabilityRequiredFieldsAndSeverityMapping(t *testing.T) {
 	for i, tc := range mapping {
 		findings = append(findings, testFinding("rule."+string(tc.in), "src/f.go", string(tc.in), tc.in, i+2))
 	}
-	doc := mustSAST(t, &Report{Findings: findings}, "15.2.1")
+	doc := mustSAST(t, &Report{GeneratedAt: sastGeneratedAt, Findings: findings}, "15.2.1")
 	if len(doc.Vulnerabilities) != len(mapping) {
 		t.Fatalf("len(vulnerabilities) = %d, want %d", len(doc.Vulnerabilities), len(mapping))
 	}
@@ -170,7 +246,7 @@ func TestSASTCWEIdentifierFromNumericAndPrefixed(t *testing.T) {
 	for _, tc := range cases {
 		f := testFinding("buf", "a.c", "overflow", model.SeverityMajor, 10)
 		f.CWE = tc.cwe
-		doc := mustSAST(t, &Report{Findings: []model.Finding{f}}, "15.2.1")
+		doc := mustSAST(t, &Report{GeneratedAt: sastGeneratedAt, Findings: []model.Finding{f}}, "15.2.1")
 		v := doc.Vulnerabilities[0]
 		if len(v.Identifiers) != 2 {
 			t.Fatalf("CWE %q: identifiers len = %d, want 2", tc.cwe, len(v.Identifiers))
@@ -195,7 +271,7 @@ func TestSASTCWEIdentifierFromNumericAndPrefixed(t *testing.T) {
 func TestSASTMalformedCWEIsSkipped(t *testing.T) {
 	f := testFinding("r", "a.go", "t", model.SeverityInfo, 1)
 	f.CWE = "not-a-cwe"
-	doc := mustSAST(t, &Report{Findings: []model.Finding{f}}, "15.2.1")
+	doc := mustSAST(t, &Report{GeneratedAt: sastGeneratedAt, Findings: []model.Finding{f}}, "15.2.1")
 	ids := doc.Vulnerabilities[0].Identifiers
 	if len(ids) != 1 {
 		t.Fatalf("identifiers len = %d, want 1 (malformed CWE skipped)", len(ids))
@@ -206,9 +282,12 @@ func TestSASTMalformedCWEIsSkipped(t *testing.T) {
 }
 
 func TestSASTVulnerabilityIDIsStableUUID(t *testing.T) {
-	r := &Report{Findings: []model.Finding{
-		testFinding("r", "a.go", "t", model.SeverityInfo, 4),
-	}}
+	r := &Report{
+		GeneratedAt: sastGeneratedAt,
+		Findings: []model.Finding{
+			testFinding("r", "a.go", "t", model.SeverityInfo, 4),
+		},
+	}
 	a := mustSAST(t, r, "15.2.1")
 	b := mustSAST(t, r, "15.2.1")
 	id := a.Vulnerabilities[0].ID
@@ -225,7 +304,7 @@ func TestSASTVulnerabilityIDIsStableUUID(t *testing.T) {
 func TestSASTShortFingerprintHashesBeforeUUID(t *testing.T) {
 	f := testFinding("r", "a.go", "t", model.SeverityInfo, 1)
 	f.Fingerprint = "abc"
-	doc := mustSAST(t, &Report{Findings: []model.Finding{f}}, "15.2.1")
+	doc := mustSAST(t, &Report{GeneratedAt: sastGeneratedAt, Findings: []model.Finding{f}}, "15.2.1")
 	sum := sha256.Sum256([]byte("abc"))
 	h := hex.EncodeToString(sum[:])
 	want := h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
@@ -238,7 +317,7 @@ func TestSASTShortFingerprintHashesBeforeUUID(t *testing.T) {
 }
 
 func TestSASTFirstByteIsObjectNoBOM(t *testing.T) {
-	raw, err := SAST(&Report{}, "15.2.1")
+	raw, err := SAST(&Report{GeneratedAt: sastGeneratedAt}, "15.2.1")
 	if err != nil {
 		t.Fatalf("SAST: %v", err)
 	}
@@ -248,7 +327,7 @@ func TestSASTFirstByteIsObjectNoBOM(t *testing.T) {
 }
 
 func TestSASTEmptyVulnerabilitiesIsArrayNotNull(t *testing.T) {
-	raw, err := SAST(&Report{}, "15.2.1")
+	raw, err := SAST(&Report{GeneratedAt: sastGeneratedAt}, "15.2.1")
 	if err != nil {
 		t.Fatalf("SAST: %v", err)
 	}

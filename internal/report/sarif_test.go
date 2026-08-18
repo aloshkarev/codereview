@@ -2,6 +2,7 @@ package report
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"gitlab.local/tools/codereview/internal/model"
@@ -21,6 +22,7 @@ type sarifDoc struct {
 		Results []struct {
 			RuleID    string `json:"ruleId"`
 			RuleIndex int    `json:"ruleIndex"`
+			Level     string `json:"level"`
 			Message   struct {
 				Text string `json:"text"`
 			} `json:"message"`
@@ -79,6 +81,54 @@ func TestSARIFRuleIndexPointsAtMatchingRule(t *testing.T) {
 		got := run.Tool.Driver.Rules[res.RuleIndex].ID
 		if got != res.RuleID {
 			t.Errorf("results[%d].ruleIndex points at %q, want ruleId %q", i, got, res.RuleID)
+		}
+	}
+}
+
+func TestSARIFEmptyRuleIDReturnsError(t *testing.T) {
+	_, err := SARIF(&Report{Findings: []model.Finding{
+		{
+			Path:     "pkg/scan.go",
+			Title:    "missing rule",
+			Severity: model.SeverityMajor,
+			Line:     8,
+		},
+	}})
+	if err == nil {
+		t.Fatal("SARIF with empty RuleID: want error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "0") {
+		t.Errorf("error %q must name finding index 0", msg)
+	}
+	if !strings.Contains(msg, "pkg/scan.go") {
+		t.Errorf("error %q must name Path pkg/scan.go", msg)
+	}
+}
+
+func TestSARIFLevelMapping(t *testing.T) {
+	cases := []struct {
+		sev  model.Severity
+		want string
+	}{
+		{model.SeverityBlocker, "error"},
+		{model.SeverityCritical, "error"},
+		{model.SeverityMajor, "warning"},
+		{model.SeverityMinor, "note"},
+		{model.SeverityInfo, "note"},
+	}
+	var findings []model.Finding
+	for i, tc := range cases {
+		findings = append(findings, testFinding("r."+string(tc.sev), "a.go", string(tc.sev), tc.sev, i+1))
+	}
+	doc := mustSARIF(t, &Report{Findings: findings})
+	if len(doc.Runs[0].Results) != len(cases) {
+		t.Fatalf("len(results) = %d, want %d", len(doc.Runs[0].Results), len(cases))
+	}
+	for i, tc := range cases {
+		got := doc.Runs[0].Results[i].Level
+		if got != tc.want {
+			t.Errorf("severity %s → level %q, want %q", tc.sev, got, tc.want)
 		}
 	}
 }

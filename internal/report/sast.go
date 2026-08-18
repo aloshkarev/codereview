@@ -17,6 +17,13 @@ const gitlabTimeLayout = "2006-01-02T15:04:05"
 
 var cwePattern = regexp.MustCompile(`(?i)^(?:cwe-)?([0-9]+)$`)
 
+// GitLab's schema constrains version to ^[0-9]+\.[0-9]+\.[0-9]+$. A well-shaped
+// version still does not prove the running GitLab instance vendors that schema
+// version — that has to be confirmed against the instance.
+var sastSchemaVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+
+const sastDescriptionMaxRunes = 1048576
+
 type sastDocument struct {
 	Version         string     `json:"version"`
 	Scan            sastScan   `json:"scan"`
@@ -71,7 +78,16 @@ func SAST(r *Report, schemaVersion string) ([]byte, error) {
 	if schemaVersion == "" {
 		return nil, fmt.Errorf("sast schema version is required")
 	}
+	if !sastSchemaVersionPattern.MatchString(schemaVersion) {
+		return nil, fmt.Errorf("sast schema version %q does not match ^[0-9]+\\.[0-9]+\\.[0-9]+$", schemaVersion)
+	}
+	if r == nil || r.GeneratedAt.IsZero() {
+		return nil, fmt.Errorf("sast GeneratedAt is zero")
+	}
 	findings := findingsOf(r)
+	if err := requireNonEmptyRuleIDs(findings); err != nil {
+		return nil, err
+	}
 	vulns := make([]sastVuln, 0, len(findings))
 	for _, f := range findings {
 		vulns = append(vulns, sastVulnerability(f))
@@ -141,7 +157,7 @@ func sastVulnerability(f model.Finding) sastVuln {
 	return sastVuln{
 		ID:          vulnerabilityID(findingFingerprint(f)),
 		Name:        truncateRunes(name, 255),
-		Description: desc,
+		Description: truncateRunes(desc, sastDescriptionMaxRunes),
 		Severity:    sastSeverity(f.Severity),
 		Solution:    truncateRunes(f.Suggestion, 7000),
 		Identifiers: ids,

@@ -21,6 +21,9 @@ type codeClimateLines struct {
 
 func CodeClimate(r *Report) ([]byte, error) {
 	findings := findingsOf(r)
+	if err := requireNonEmptyRuleIDs(findings); err != nil {
+		return nil, err
+	}
 	issues := make([]codeClimateIssue, 0, len(findings))
 	for _, f := range findings {
 		issues = append(issues, codeClimateIssue{
@@ -42,11 +45,4 @@ func codeClimateSeverity(s model.Severity) string {
 		return string(s)
 	}
 	return string(model.SeverityInfo)
-}
-
-func findingsOf(r *Report) []model.Finding {
-	if r == nil {
-		return nil
-	}
-	return r.Findings
 }
