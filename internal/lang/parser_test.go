@@ -41,6 +41,7 @@ type wantSymbol struct {
 	Kind      SymbolKind
 	StartLine int
 	EndLine   int
+	NameLine  int
 	Receiver  string
 	SigPrefix string
 }
@@ -79,7 +80,7 @@ func TestDefinitionsCPP(t *testing.T) {
 		{Name: "area", Kind: SymbolMethod, StartLine: 13, EndLine: 15, SigPrefix: "int area() const {"},
 		{Name: "grow", Kind: SymbolMethod, StartLine: 17, EndLine: 21, SigPrefix: "int grow(int delta) {"},
 		{Name: "height_", Kind: SymbolField, StartLine: 24, EndLine: 24, SigPrefix: "int height_;"},
-		{Name: "twice", Kind: SymbolFunction, StartLine: 27, EndLine: 30, SigPrefix: "template <typename T>"},
+		{Name: "twice", Kind: SymbolFunction, StartLine: 27, EndLine: 30, NameLine: 28, SigPrefix: "template <typename T>"},
 		{Name: "scale", Kind: SymbolFunction, StartLine: 32, EndLine: 34, SigPrefix: "int scale(int n) {"},
 		{Name: "main", Kind: SymbolFunction, StartLine: 38, EndLine: 43, SigPrefix: "int main() {"},
 		{Name: "Box", Kind: SymbolType, StartLine: 45, EndLine: 48, SigPrefix: "class Box {"},
@@ -145,7 +146,7 @@ func TestDefinitionsPython(t *testing.T) {
 		{Name: "add", Kind: SymbolMethod, StartLine: 13, EndLine: 14, SigPrefix: "def add(self, n):"},
 		{Name: "total", Kind: SymbolFunction, StartLine: 17, EndLine: 19, SigPrefix: "def total(c):"},
 		{Name: "mark", Kind: SymbolFunction, StartLine: 22, EndLine: 23, SigPrefix: "def mark(fn):"},
-		{Name: "tagged", Kind: SymbolFunction, StartLine: 26, EndLine: 28, SigPrefix: "@mark"},
+		{Name: "tagged", Kind: SymbolFunction, StartLine: 26, EndLine: 28, NameLine: 27, SigPrefix: "@mark"},
 		{Name: "unused_helper", Kind: SymbolFunction, StartLine: 31, EndLine: 33, SigPrefix: "def unused_helper():"},
 		{Name: "origin_label", Kind: SymbolFunction, StartLine: 36, EndLine: 40, SigPrefix: "def origin_label():"},
 	}
@@ -425,6 +426,12 @@ func assertSymbols(t *testing.T, path string, got []Symbol, want []wantSymbol) {
 		}
 		if g.StartLine < 1 || g.EndLine < g.StartLine {
 			t.Errorf("symbol[%d] %s invalid 1-based range %d-%d", i, w.Name, g.StartLine, g.EndLine)
+		}
+		if g.NameLine < g.StartLine || g.NameLine > g.EndLine {
+			t.Errorf("symbol[%d] %s NameLine = %d, want inside [%d, %d]", i, w.Name, g.NameLine, g.StartLine, g.EndLine)
+		}
+		if w.NameLine != 0 && g.NameLine != w.NameLine {
+			t.Errorf("symbol[%d] %s NameLine = %d, want %d", i, w.Name, g.NameLine, w.NameLine)
 		}
 		if g.Receiver != w.Receiver {
 			t.Errorf("symbol[%d] %s Receiver = %q, want %q", i, w.Name, g.Receiver, w.Receiver)

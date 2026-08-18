@@ -96,6 +96,54 @@ func TestPackItemsZeroBudgetKeepsAll(t *testing.T) {
 	}
 }
 
+func TestPackItemsFirstLineAloneExceedsBudget(t *testing.T) {
+	items := []Item{
+		{Path: "big.go", Content: strings.Repeat("x", 200)},
+		{Path: "other.go", Content: "y"},
+	}
+	budget := 1
+	if EstimateTokens(items[0].Content) <= budget {
+		t.Fatal("test setup: first item must exceed budget")
+	}
+	kept, total := PackItems(items, budget)
+	if len(kept) != 1 {
+		t.Fatalf("kept %d items, want 1", len(kept))
+	}
+	if kept[0].Content != truncatedMarker {
+		t.Errorf("Content = %q, want exactly %q", kept[0].Content, truncatedMarker)
+	}
+	if total != EstimateTokens(truncatedMarker) {
+		t.Errorf("total = %d, want EstimateTokens of marker %d", total, EstimateTokens(truncatedMarker))
+	}
+}
+
+func TestPackItemsContentWithoutNewline(t *testing.T) {
+	fit := Item{Path: "a.go", Content: "abcd"}
+	kept, total := PackItems([]Item{fit}, 10)
+	if len(kept) != 1 || kept[0].Content != "abcd" {
+		t.Errorf("fitting no-newline: kept %#v, want whole content", kept)
+	}
+	if total != EstimateTokens("abcd") {
+		t.Errorf("fitting total = %d, want %d", total, EstimateTokens("abcd"))
+	}
+
+	big := Item{Path: "b.go", Content: strings.Repeat("y", 200)}
+	budget := 2
+	if EstimateTokens(big.Content) <= budget {
+		t.Fatal("test setup: no-newline content must exceed budget")
+	}
+	kept, total = PackItems([]Item{big}, budget)
+	if len(kept) != 1 {
+		t.Fatalf("exceeding no-newline kept %d, want 1", len(kept))
+	}
+	if kept[0].Content != truncatedMarker {
+		t.Errorf("exceeding no-newline Content = %q, want exactly %q", kept[0].Content, truncatedMarker)
+	}
+	if total != EstimateTokens(truncatedMarker) {
+		t.Errorf("exceeding total = %d, want %d", total, EstimateTokens(truncatedMarker))
+	}
+}
+
 func pathsOf(items []Item) []string {
 	out := make([]string, len(items))
 	for i, it := range items {

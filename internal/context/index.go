@@ -55,7 +55,6 @@ type Index struct {
 	refs      map[string][]Reference
 	enclosing map[lineKey]string
 	mtimes    map[string]time.Time
-	builtAt   time.Time
 	root      string
 }
 
@@ -120,6 +119,7 @@ func BuildIndex(ctx gocontext.Context, repoRoot string, p *lang.Parser, opts Ind
 func collectFiles(ctx gocontext.Context, root string, p *lang.Parser, opts IndexOptions) ([]fileJob, []string, error) {
 	var jobs []fileJob
 	var diags []string
+	maxFilesNoted := false
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -140,9 +140,6 @@ func collectFiles(ctx gocontext.Context, root string, p *lang.Parser, opts Index
 			if d.Name() == ".git" || (relSlash != "." && gitdiff.IsVendored(relSlash)) {
 				return filepath.SkipDir
 			}
-			return nil
-		}
-		if len(jobs) >= opts.MaxFiles {
 			return nil
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
@@ -173,6 +170,13 @@ func collectFiles(ctx gocontext.Context, root string, p *lang.Parser, opts Index
 			return nil
 		}
 		if gitdiff.IsGenerated(relSlash, head) {
+			return nil
+		}
+		if len(jobs) >= opts.MaxFiles {
+			if !maxFilesNoted {
+				diags = append(diags, fmt.Sprintf("MaxFiles %d reached; further supported files were skipped (first skipped: %s)", opts.MaxFiles, relSlash))
+				maxFilesNoted = true
+			}
 			return nil
 		}
 		jobs = append(jobs, fileJob{abs: path, rel: relSlash, lang: language, info: info})
@@ -271,14 +275,18 @@ func indexFile(p *lang.Parser, job fileJob) fileResult {
 		return out
 	}
 	out.defs = defs
-	defStart := make(map[string]map[int]struct{}, len(defs))
+	defNameLine := make(map[string]map[int]struct{}, len(defs))
 	for _, d := range defs {
-		lines, ok := defStart[d.Name]
+		line := d.NameLine
+		if line == 0 {
+			line = d.StartLine
+		}
+		lines, ok := defNameLine[d.Name]
 		if !ok {
 			lines = make(map[int]struct{})
-			defStart[d.Name] = lines
+			defNameLine[d.Name] = lines
 		}
-		lines[d.StartLine] = struct{}{}
+		lines[line] = struct{}{}
 	}
 
 	raw := strings.Split(string(src), "\n")
@@ -290,30 +298,42 @@ func indexFile(p *lang.Parser, job fileJob) fileResult {
 		if name, ok := innermostName(defs, lineNo); ok {
 			out.enclosing[lineNo] = name
 		}
-		if line == "" {
+	}
+
+	occs, err := p.IdentifierOccurrences(job.lang, src)
+	if err != nil {
+		// Drop any partial result: a failed identifier scan is treated
+		// as "skip this file", not as a truncated index.
+		return fileResult{rel: job.rel, diag: fmt.Sprintf("skip %s: %v", job.rel, err)}
+	}
+	type nameLine struct {
+		name string
+		line int
+	}
+	seen := make(map[nameLine]struct{})
+	for _, occ := range occs {
+		if occ.Name == "" || occ.Line < 1 {
 			continue
 		}
-		// lang.ReferencedIdentifiers returns names, not positions. One call
-		// per line yields 1-based locations without copying tree-sitter
-		// identifier walks out of lang. Cost: one parse per source line.
-		ids, err := p.ReferencedIdentifiers(job.lang, src, lineNo, lineNo)
-		if err != nil {
-			// Drop any partial result: a failed identifier scan is treated
-			// as "skip this file", not as a truncated index.
-			return fileResult{rel: job.rel, diag: fmt.Sprintf("skip %s: %v", job.rel, err)}
-		}
-		text := strings.TrimRight(line, "\r")
-		for _, id := range ids {
-			if starts, ok := defStart[id]; ok {
-				if _, isDef := starts[lineNo]; isDef {
-					continue
-				}
+		if lines, ok := defNameLine[occ.Name]; ok {
+			if _, isDef := lines[occ.Line]; isDef {
+				continue
 			}
-			out.refs = append(out.refs, namedRef{
-				name: id,
-				ref:  Reference{Path: job.rel, Line: lineNo, Text: text},
-			})
 		}
+		k := nameLine{name: occ.Name, line: occ.Line}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		idx := occ.Line - 1
+		if idx >= len(raw) {
+			continue
+		}
+		text := strings.TrimRight(raw[idx], "\r")
+		out.refs = append(out.refs, namedRef{
+			name: occ.Name,
+			ref:  Reference{Path: job.rel, Line: occ.Line, Text: text},
+		})
 	}
 	return out
 }
@@ -352,7 +372,6 @@ func mergeIndex(root string, diags []string, results []fileResult) *Index {
 		refs:        make(map[string][]Reference),
 		enclosing:   make(map[lineKey]string),
 		mtimes:      make(map[string]time.Time),
-		builtAt:     time.Now(),
 		root:        root,
 	}
 	for _, r := range results {

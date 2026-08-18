@@ -48,12 +48,8 @@ func (b *builtin) Fetch(ctx gocontext.Context, req Request) (Pack, error) {
 }
 
 func (b *builtin) unserved(kind Kind) Pack {
-	fresh := FreshnessPartial
-	if b.idx != nil {
-		fresh = FreshnessFresh
-	}
 	return Pack{
-		Freshness: fresh,
+		Freshness: FreshnessPartial,
 		Providers: []string{builtinName},
 		Notes:     []string{fmt.Sprintf("builtin provider does not serve kind %q", kind)},
 	}
@@ -172,15 +168,43 @@ func (b *builtin) readFile(req Request) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("read %s: %w", req.Path, err)
 	}
 	abs := filepath.Join(root, filepath.FromSlash(req.Path))
-	rel, err := filepath.Rel(root, abs)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		return nil, "", fmt.Errorf("read %s: path escapes repository root", req.Path)
+	if err := pathInsideRoot(root, abs); err != nil {
+		return nil, "", fmt.Errorf("read %s: %w", req.Path, err)
+	}
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return nil, "", fmt.Errorf("read %s: %w", req.Path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, "", fmt.Errorf("read %s: %w", req.Path, fmt.Errorf("symbolic link"))
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, "", fmt.Errorf("read %s: %w", req.Path, err)
+	}
+	resolvedAbs, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return nil, "", fmt.Errorf("read %s: %w", req.Path, err)
+	}
+	if err := pathInsideRoot(resolvedRoot, resolvedAbs); err != nil {
+		return nil, "", fmt.Errorf("read %s: %w", req.Path, err)
 	}
 	src, err := os.ReadFile(abs)
 	if err != nil {
 		return nil, "", fmt.Errorf("read %s: %w", req.Path, err)
 	}
 	return src, abs, nil
+}
+
+func pathInsideRoot(root, abs string) error {
+	rel, err := filepath.Rel(root, abs)
+	if err != nil {
+		return err
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("path escapes repository root")
+	}
+	return nil
 }
 
 func (b *builtin) definitionsFreshness() Freshness {

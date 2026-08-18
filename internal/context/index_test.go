@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -208,6 +209,145 @@ func TestBuildIndexCancelled(t *testing.T) {
 	if !strings.Contains(err.Error(), gocontext.Canceled.Error()) && err != gocontext.Canceled {
 		t.Errorf("error %q does not wrap context cancellation", err)
 	}
+}
+
+func testdataFixture(t *testing.T, rel string) []byte {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	p := filepath.Join(filepath.Dir(file), "..", "..", "test", "testdata", "fixtures", rel)
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("read fixture %s: %v", rel, err)
+	}
+	return b
+}
+
+func TestBuildIndexMaxFilesEmitsDiagnostic(t *testing.T) {
+	root := writeRepo(t, map[string]string{
+		"a.go": "package a\n\nfunc A() {}\n",
+		"b.go": "package b\n\nfunc B() {}\n",
+		"c.go": "package c\n\nfunc C() {}\n",
+	})
+	idx := buildTestIndex(t, root, IndexOptions{MaxFiles: 1})
+	if !hasDiagnosticContaining(idx.Diagnostics, "MaxFiles") {
+		t.Fatalf("Diagnostics = %v, want a diagnostic naming the MaxFiles cap", idx.Diagnostics)
+	}
+	if !hasDiagnosticContaining(idx.Diagnostics, "b.go") {
+		t.Errorf("Diagnostics = %v, want first skipped path b.go", idx.Diagnostics)
+	}
+	if got := idx.DefinitionsOf("A"); len(got) != 1 || got[0].Path != "a.go" {
+		t.Errorf("first lexical file not indexed: %v", formatDefs(got))
+	}
+	if got := idx.DefinitionsOf("B"); len(got) != 0 {
+		t.Errorf("B indexed despite MaxFiles:1: %v", formatDefs(got))
+	}
+	if got := idx.DefinitionsOf("C"); len(got) != 0 {
+		t.Errorf("C indexed despite MaxFiles:1: %v", formatDefs(got))
+	}
+}
+
+func TestReferencesToSkipsPythonDecoratorNameLine(t *testing.T) {
+	src := testdataFixture(t, "python/sample.py")
+	root := writeRepo(t, map[string]string{"sample.py": string(src)})
+	idx := buildTestIndex(t, root, IndexOptions{})
+	defs := idx.DefinitionsOf("tagged")
+	if len(defs) != 1 {
+		t.Fatalf("DefinitionsOf(tagged) = %v, want 1", formatDefs(defs))
+	}
+	if defs[0].StartLine != 26 || defs[0].NameLine != 27 {
+		t.Errorf("tagged StartLine=%d NameLine=%d, want 26/27", defs[0].StartLine, defs[0].NameLine)
+	}
+	got := idx.ReferencesTo("tagged")
+	want := []Reference{
+		{Path: "sample.py", Line: 33, Text: "    return tagged()"},
+		{Path: "sample.py", Line: 38, Text: "    if tagged() == 0:"},
+	}
+	assertRefs(t, got, want)
+	for _, r := range got {
+		if r.Path == "sample.py" && r.Line == 27 {
+			t.Errorf("definition name line reported as reference: %+v", r)
+		}
+	}
+}
+
+func TestReferencesToSkipsCPPTemplateNameLine(t *testing.T) {
+	src := testdataFixture(t, "cpp/sample.cpp")
+	root := writeRepo(t, map[string]string{"sample.cpp": string(src)})
+	idx := buildTestIndex(t, root, IndexOptions{})
+	defs := idx.DefinitionsOf("twice")
+	if len(defs) != 1 {
+		t.Fatalf("DefinitionsOf(twice) = %v, want 1", formatDefs(defs))
+	}
+	if defs[0].StartLine != 27 || defs[0].NameLine != 28 {
+		t.Errorf("twice StartLine=%d NameLine=%d, want 27/28", defs[0].StartLine, defs[0].NameLine)
+	}
+	got := idx.ReferencesTo("twice")
+	want := []Reference{
+		{Path: "sample.cpp", Line: 33, Text: "  return twice(n);"},
+	}
+	assertRefs(t, got, want)
+	for _, r := range got {
+		if r.Path == "sample.cpp" && r.Line == 28 {
+			t.Errorf("definition name line reported as reference: %+v", r)
+		}
+	}
+}
+
+func TestReferencesToKeepsRecursiveCallInDecoratedPython(t *testing.T) {
+	src := "def mark(fn):\n    return fn\n\n@mark\ndef tagged():\n    return tagged()\n"
+	root := writeRepo(t, map[string]string{"mod.py": src})
+	idx := buildTestIndex(t, root, IndexOptions{})
+	defs := idx.DefinitionsOf("tagged")
+	if len(defs) != 1 {
+		t.Fatalf("DefinitionsOf(tagged) = %v, want 1", formatDefs(defs))
+	}
+	if defs[0].StartLine != 4 || defs[0].NameLine != 5 {
+		t.Errorf("tagged StartLine=%d NameLine=%d, want 4/5", defs[0].StartLine, defs[0].NameLine)
+	}
+	got := idx.ReferencesTo("tagged")
+	want := []Reference{
+		{Path: "mod.py", Line: 6, Text: "    return tagged()"},
+	}
+	assertRefs(t, got, want)
+}
+
+func TestReferencesToKeepsRecursiveCallInCPPTemplate(t *testing.T) {
+	src := "template <typename T>\nT twice(T value) {\n  return twice(value);\n}\n"
+	root := writeRepo(t, map[string]string{"t.cpp": src})
+	idx := buildTestIndex(t, root, IndexOptions{})
+	defs := idx.DefinitionsOf("twice")
+	if len(defs) != 1 {
+		t.Fatalf("DefinitionsOf(twice) = %v, want 1", formatDefs(defs))
+	}
+	if defs[0].StartLine != 1 || defs[0].NameLine != 2 {
+		t.Errorf("twice StartLine=%d NameLine=%d, want 1/2", defs[0].StartLine, defs[0].NameLine)
+	}
+	got := idx.ReferencesTo("twice")
+	want := []Reference{
+		{Path: "t.cpp", Line: 3, Text: "  return twice(value);"},
+	}
+	assertRefs(t, got, want)
+}
+
+func TestReferencesToSkipsGoMultilineMethodNameLine(t *testing.T) {
+	src := "package p\n\ntype T struct{}\n\nfunc (\n\tt *T,\n) Foo() {\n\tt.Foo()\n}\n"
+	root := writeRepo(t, map[string]string{"p.go": src})
+	idx := buildTestIndex(t, root, IndexOptions{})
+	defs := idx.DefinitionsOf("Foo")
+	if len(defs) != 1 {
+		t.Fatalf("DefinitionsOf(Foo) = %v, want 1", formatDefs(defs))
+	}
+	if defs[0].StartLine != 5 || defs[0].NameLine != 7 {
+		t.Errorf("Foo StartLine=%d NameLine=%d, want 5/7", defs[0].StartLine, defs[0].NameLine)
+	}
+	got := idx.ReferencesTo("Foo")
+	want := []Reference{
+		{Path: "p.go", Line: 8, Text: "\tt.Foo()"},
+	}
+	assertRefs(t, got, want)
 }
 
 func assertRefs(t *testing.T, got, want []Reference) {

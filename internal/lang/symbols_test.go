@@ -341,6 +341,123 @@ func TestReferencedIdentifiersUnsupportedLanguage(t *testing.T) {
 	}
 }
 
+func TestIdentifierOccurrencesExcludesCommentsAndStrings(t *testing.T) {
+	p := newTestParser(t)
+	src := []byte("package p\n\nfunc f() {\n\t// hiddenIdent\n\t_ = \"stringIdent\"\n\tuse(realIdent)\n}\n")
+	got, err := p.IdentifierOccurrences(model.LangGo, src)
+	if err != nil {
+		t.Fatalf("IdentifierOccurrences: %v", err)
+	}
+	if hasOccName(got, "hiddenIdent") || hasOccName(got, "stringIdent") {
+		t.Errorf("comment or string identifier leaked: %v", occSummary(got))
+	}
+	if !hasOccName(got, "use") || !hasOccName(got, "realIdent") {
+		t.Errorf("missing call identifiers in %v", occSummary(got))
+	}
+}
+
+func TestIdentifierOccurrencesOneBasedLines(t *testing.T) {
+	p := newTestParser(t)
+	src := []byte("package p\n\nfunc f() {\n\tuse(x)\n}\n")
+	got, err := p.IdentifierOccurrences(model.LangGo, src)
+	if err != nil {
+		t.Fatalf("IdentifierOccurrences: %v", err)
+	}
+	if len(got) == 0 {
+		t.Fatal("no occurrences")
+	}
+	var sawUse, sawX bool
+	for _, o := range got {
+		if o.Line < 1 {
+			t.Errorf("Line = %d for %q, want 1-based", o.Line, o.Name)
+		}
+		if o.Name == "use" {
+			sawUse = true
+			if o.Line != 4 {
+				t.Errorf("use Line = %d, want 4", o.Line)
+			}
+		}
+		if o.Name == "x" {
+			sawX = true
+			if o.Line != 4 {
+				t.Errorf("x Line = %d, want 4", o.Line)
+			}
+		}
+	}
+	if !sawUse || !sawX {
+		t.Errorf("missing use/x in %v", occSummary(got))
+	}
+}
+
+func TestIdentifierOccurrencesUnsupportedLanguage(t *testing.T) {
+	p := newTestParser(t)
+	_, err := p.IdentifierOccurrences(model.LangOther, []byte("x"))
+	if err == nil {
+		t.Fatal("expected error for unsupported language")
+	}
+	if !strings.Contains(err.Error(), string(model.LangOther)) {
+		t.Errorf("error %q does not name language %q", err, model.LangOther)
+	}
+}
+
+func TestIdentifierOccurrencesRangeMatchesReferencedIdentifiers(t *testing.T) {
+	p := newTestParser(t)
+	cases := []struct {
+		lang       model.Language
+		rel        string
+		start, end int
+	}{
+		{model.LangGo, "go/sample.go", 28, 31},
+		{model.LangPython, "python/sample.py", 31, 33},
+		{model.LangCPP, "cpp/sample.cpp", 32, 34},
+		{model.LangC, "c/sample.c", 26, 26},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.lang), func(t *testing.T) {
+			src := fixtureBytes(t, tc.rel)
+			want, err := p.ReferencedIdentifiers(tc.lang, src, tc.start, tc.end)
+			if err != nil {
+				t.Fatalf("ReferencedIdentifiers: %v", err)
+			}
+			occs, err := p.IdentifierOccurrences(tc.lang, src)
+			if err != nil {
+				t.Fatalf("IdentifierOccurrences: %v", err)
+			}
+			found := make(map[string]struct{})
+			for _, o := range occs {
+				if o.Line >= tc.start && o.Line <= tc.end {
+					found[o.Name] = struct{}{}
+				}
+			}
+			got := make([]string, 0, len(found))
+			for name := range found {
+				got = append(got, name)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				t.Errorf("uniqued IdentifierOccurrences in [%d,%d] = %v, want ReferencedIdentifiers %v", tc.start, tc.end, got, want)
+			}
+		})
+	}
+}
+
+func hasOccName(occs []IdentifierOccurrence, name string) bool {
+	for _, o := range occs {
+		if o.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func occSummary(occs []IdentifierOccurrence) []string {
+	out := make([]string, len(occs))
+	for i, o := range occs {
+		out[i] = o.Name
+	}
+	return out
+}
+
 func hasDup(ss []string) bool {
 	seen := make(map[string]struct{}, len(ss))
 	for _, s := range ss {

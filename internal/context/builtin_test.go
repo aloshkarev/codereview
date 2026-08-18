@@ -100,15 +100,19 @@ func TestBuiltinCallersReturnsReferenceSites(t *testing.T) {
 	if len(pack.Items) != len(want) {
 		t.Fatalf("items = %v, want %d caller sites", itemSummary(pack.Items), len(want))
 	}
-	got := map[string]Item{}
+	type site struct {
+		path string
+		line int
+	}
+	got := map[site]Item{}
 	for _, it := range pack.Items {
-		got[it.Path] = it
+		got[site{it.Path, it.StartLine}] = it
 		if it.Kind != KindCallers || it.Symbol != "compute" {
 			t.Errorf("item %+v: want kind=%s symbol=compute", it, KindCallers)
 		}
 	}
 	for _, w := range want {
-		it, ok := got[w.path]
+		it, ok := got[site{w.path, w.line}]
 		if !ok {
 			t.Errorf("missing caller %s:%d", w.path, w.line)
 			continue
@@ -163,10 +167,13 @@ func TestBuiltinDoesNotServeTestsOrAPIContract(t *testing.T) {
 	p := NewBuiltin(testParser(t), idx)
 	t.Cleanup(func() { _ = p.Close() })
 
-	for _, kind := range []Kind{KindTests, KindAPIContract} {
+	for _, kind := range []Kind{KindTests, KindAPIContract, Kind("not_a_real_kind")} {
 		pack, err := p.Fetch(gocontext.Background(), Request{RepoRoot: root, Kind: kind})
 		if err != nil {
 			t.Fatalf("Fetch %s: %v", kind, err)
+		}
+		if pack.Freshness != FreshnessPartial {
+			t.Errorf("%s Freshness = %q, want %q", kind, pack.Freshness, FreshnessPartial)
 		}
 		if len(pack.Items) != 0 {
 			t.Errorf("%s items = %v, want empty", kind, itemSummary(pack.Items))
@@ -200,6 +207,109 @@ func TestBuiltinStaleWhenIndexedFileChanges(t *testing.T) {
 	if pack.Freshness != FreshnessStale {
 		t.Errorf("Freshness = %q, want %q after the indexed file changed on disk", pack.Freshness, FreshnessStale)
 	}
+}
+
+func TestBuiltinImpact(t *testing.T) {
+	root := fixtureRepo(t)
+	idx := buildTestIndex(t, root, IndexOptions{})
+	p := NewBuiltin(testParser(t), idx)
+	t.Cleanup(func() { _ = p.Close() })
+
+	pack, err := p.Fetch(gocontext.Background(), Request{
+		RepoRoot: root,
+		Symbol:   "compute",
+		Kind:     KindImpact,
+	})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	want := []struct {
+		path string
+		line int
+		text string
+	}{
+		{"compute.go", 8, "\treturn compute()"},
+		{"use_a.rs", 2, "\tlet _ = compute();"},
+		{"use_b.c", 2, "\treturn compute();"},
+		{"use_a.rs", 6, "\tuse_a();"},
+	}
+	if len(pack.Items) != len(want) {
+		t.Fatalf("items = %v, want %d impact sites", itemSummary(pack.Items), len(want))
+	}
+	type site struct {
+		path string
+		line int
+	}
+	got := map[site]Item{}
+	for _, it := range pack.Items {
+		got[site{it.Path, it.StartLine}] = it
+		if it.Kind != KindImpact {
+			t.Errorf("item %+v: want kind=%s", it, KindImpact)
+		}
+		if it.Symbol != "compute" {
+			t.Errorf("item %+v: want symbol=compute", it)
+		}
+	}
+	for _, w := range want {
+		it, ok := got[site{w.path, w.line}]
+		if !ok {
+			t.Errorf("missing impact %s:%d", w.path, w.line)
+			continue
+		}
+		if it.StartLine != w.line || it.EndLine != w.line {
+			t.Errorf("%s: lines %d-%d, want %d", w.path, it.StartLine, it.EndLine, w.line)
+		}
+		if it.Content != w.text {
+			t.Errorf("%s:%d Content = %q, want %q", w.path, w.line, it.Content, w.text)
+		}
+	}
+}
+
+func TestBuiltinDefinitionsRefusesSymlinkOutOfRoot(t *testing.T) {
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "secret.go")
+	secret := "package secret\n\nfunc leaked() int { return 42 }\n"
+	if err := os.WriteFile(outsideFile, []byte(secret), 0o644); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	root := writeRepo(t, map[string]string{"compute.go": fileComputeGo})
+	link := filepath.Join(root, "link.go")
+	if err := os.Symlink(outsideFile, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	idx := buildTestIndex(t, root, IndexOptions{})
+	p := NewBuiltin(testParser(t), idx)
+	t.Cleanup(func() { _ = p.Close() })
+
+	pack, err := p.Fetch(gocontext.Background(), Request{
+		RepoRoot:  root,
+		Path:      "link.go",
+		StartLine: 1,
+		EndLine:   10,
+		Kind:      KindDefinitions,
+	})
+	if err == nil {
+		t.Fatal("Fetch on symlink: err = nil, want error")
+	}
+	if strings.Contains(err.Error(), "leaked") || strings.Contains(err.Error(), "return 42") {
+		t.Errorf("error leaked outside file content: %v", err)
+	}
+	if strings.Contains(packToString(pack), "leaked") || strings.Contains(packToString(pack), "return 42") {
+		t.Errorf("pack leaked outside file content: %+v", pack)
+	}
+}
+
+func packToString(p Pack) string {
+	var b strings.Builder
+	for _, it := range p.Items {
+		b.WriteString(it.Path)
+		b.WriteString(it.Symbol)
+		b.WriteString(it.Content)
+	}
+	for _, n := range p.Notes {
+		b.WriteString(n)
+	}
+	return b.String()
 }
 
 func TestMultiConcatenatesAndTakesWorstFreshness(t *testing.T) {

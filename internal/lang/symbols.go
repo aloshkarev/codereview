@@ -50,12 +50,29 @@ func (p *Parser) ReferencedIdentifiers(lang model.Language, src []byte, startLin
 	err := p.withTree(lang, src, func(tree *ts.Tree, st *langState) error {
 		kw := keywordSet(lang)
 		found := make(map[string]struct{})
-		collectIdents(tree.RootNode(), src, startLine, endLine, kw, found)
+		walkIdentifiers(tree.RootNode(), src, startLine, endLine, true, kw, func(name string, _ int) {
+			found[name] = struct{}{}
+		})
 		out = make([]string, 0, len(found))
 		for name := range found {
 			out = append(out, name)
 		}
 		slices.Sort(out)
+		return nil
+	})
+	return out, err
+}
+
+func (p *Parser) IdentifierOccurrences(lang model.Language, src []byte) ([]IdentifierOccurrence, error) {
+	if !p.Supported(lang) {
+		return nil, unsupported(lang)
+	}
+	var out []IdentifierOccurrence
+	err := p.withTree(lang, src, func(tree *ts.Tree, _ *langState) error {
+		kw := keywordSet(lang)
+		walkIdentifiers(tree.RootNode(), src, 0, 0, false, kw, func(name string, line int) {
+			out = append(out, IdentifierOccurrence{Name: name, Line: line})
+		})
 		return nil
 	})
 	return out, err
@@ -127,6 +144,7 @@ func extractDefs(st *langState, tree *ts.Tree, lang model.Language, path string,
 			continue
 		}
 		start, end := nodeLines(&span)
+		nameLine, _ := nodeLines(&nameNode)
 		seen[defNode.Id()] = struct{}{}
 		out = append(out, Symbol{
 			Name:      name,
@@ -134,6 +152,7 @@ func extractDefs(st *langState, tree *ts.Tree, lang model.Language, path string,
 			Path:      path,
 			StartLine: start,
 			EndLine:   end,
+			NameLine:  nameLine,
 			Receiver:  recv,
 			Signature: firstLineSignature(src, &span),
 		})
@@ -371,12 +390,12 @@ func indexNL(b []byte) int {
 	return -1
 }
 
-func collectIdents(n *ts.Node, src []byte, startLine, endLine int, kw map[string]struct{}, out map[string]struct{}) {
+func walkIdentifiers(n *ts.Node, src []byte, startLine, endLine int, pruneRange bool, kw map[string]struct{}, visit func(name string, line int)) {
 	if n == nil {
 		return
 	}
 	ns, ne := nodeLines(n)
-	if ne < startLine || ns > endLine {
+	if pruneRange && (ne < startLine || ns > endLine) {
 		return
 	}
 	kind := n.Kind()
@@ -386,14 +405,13 @@ func collectIdents(n *ts.Node, src []byte, startLine, endLine int, kw map[string
 	if isIdentKind(kind) {
 		text := n.Utf8Text(src)
 		if text != "" {
-			_, banned := kw[text]
-			if !banned {
-				out[text] = struct{}{}
+			if _, banned := kw[text]; !banned {
+				visit(text, ns)
 			}
 		}
 	}
 	for i := uint(0); i < n.NamedChildCount(); i++ {
-		collectIdents(n.NamedChild(i), src, startLine, endLine, kw, out)
+		walkIdentifiers(n.NamedChild(i), src, startLine, endLine, pruneRange, kw, visit)
 	}
 }
 
