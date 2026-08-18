@@ -84,7 +84,7 @@ func SAST(r *Report, schemaVersion string) ([]byte, error) {
 	if r == nil || r.GeneratedAt.IsZero() {
 		return nil, fmt.Errorf("sast GeneratedAt is zero")
 	}
-	findings := findingsOf(r)
+	findings := renderFindings(r)
 	if err := requireNonEmptyRuleIDs(findings); err != nil {
 		return nil, err
 	}

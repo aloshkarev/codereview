@@ -151,4 +151,30 @@ func TestMarkdownZeroFindingsHasNoFindingsLineAndMarker(t *testing.T) {
 	if !strings.Contains(strings.ToLower(doc), "no findings") {
 		t.Error("zero findings: want an explicit \"no findings\" line")
 	}
+	if strings.Contains(doc, "Incomplete review") {
+		t.Error("clean empty report must not show the incomplete banner")
+	}
+}
+
+func TestMarkdownIncompleteRunIsUnmistakable(t *testing.T) {
+	doc := Markdown(&Report{
+		ToolVersion:     "crev-test",
+		Degraded:        true,
+		Incomplete:      true,
+		PassesPlanned:   3,
+		PassesCompleted: 0,
+		PassesFailed:    3,
+		Notes:           []string{"review: 0 of 3 planned passes completed (3 failed, 0 dropped)"},
+		Summary:         "deterministic fallback: 0 of 3 planned passes completed; 0 findings published",
+		SummaryFallback: true,
+	})
+	if !strings.Contains(doc, "Incomplete review") {
+		t.Errorf("missing Incomplete review banner:\n%s", doc)
+	}
+	if !strings.Contains(doc, "0 of 3") {
+		t.Errorf("missing completion counts:\n%s", doc)
+	}
+	if strings.Contains(doc, "no findings\n") && !strings.Contains(doc, "did not complete") {
+		t.Errorf("incomplete empty review still says bare no findings:\n%s", doc)
+	}
 }

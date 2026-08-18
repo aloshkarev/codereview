@@ -193,6 +193,7 @@ context:
       enabled: false
 
 review:
+  # omitted uses 5 / 25. Explicit 0 means publish no findings (not unlimited).
   max_findings_per_file: 5
   max_findings_total: 25
   min_confidence: 0.6
@@ -254,6 +255,15 @@ review:
     dedup_proximity: 2
     keep_on_unusable: true
     unconstrained_floor: 0.8
+  # Aggregation (T16). Caps stay on max_findings_per_file / max_findings_total:
+  # omitted uses 5 / 25; explicit 0 means publish none (not unlimited).
+  # omitted summary_llm is true (role "summary"); explicit false uses the
+  # deterministic fallback and is not a degraded run.
+  # omitted fail_on_degraded is true so an all-fail review cannot look like
+  # CI success. Explicit false fails the commit status only on fail_on.
+  aggregate:
+    summary_llm: true
+    fail_on_degraded: true
   # Pack identifiers are the embedded registry (risk class, optionally
   # qualified as class.language). Unknown keys are a validation error so a
   # typo cannot silently leave a pack running. Omitted entries stay enabled.

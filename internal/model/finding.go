@@ -41,4 +41,8 @@ type Finding struct {
 	// producing review pass. Empty for analyzer findings. T15 must not
 	// raise confidence when this is not "fresh".
 	ContextFreshness string
+	// InlineEligible is set by aggregation: true only when the primary
+	// line is an added line in the merge request diff. Out-of-diff
+	// findings stay on the report so T19 can put them in the summary.
+	InlineEligible bool
 }

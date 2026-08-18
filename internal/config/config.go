@@ -119,6 +119,7 @@ type Review struct {
 	Triage             TriageConfig          `yaml:"triage"`
 	Executor           ExecutorConfig        `yaml:"executor"`
 	Verify             VerifyConfig          `yaml:"verify"`
+	Aggregate          AggregateConfig       `yaml:"aggregate"`
 }
 
 // VerifyConfig is the T15 overlay. Pointers preserve omitted vs explicit zero
@@ -244,6 +245,28 @@ func (v VerifyConfig) ConfidenceFloor(reviewMin float64) float64 {
 		return reviewMin
 	}
 	return *v.MinConfidence
+}
+
+// AggregateConfig is the T16 overlay. Pointers preserve omitted vs explicit
+// zero/false (Task 10). Caps stay on Review as ints: Default() plus YAML
+// overlay already treats explicit 0 as "publish none".
+type AggregateConfig struct {
+	SummaryLLM     *bool `yaml:"summary_llm"`
+	FailOnDegraded *bool `yaml:"fail_on_degraded"`
+}
+
+func (a AggregateConfig) SummaryEnabled() bool {
+	if a.SummaryLLM == nil {
+		return true
+	}
+	return *a.SummaryLLM
+}
+
+func (a AggregateConfig) FailWhenDegraded() bool {
+	if a.FailOnDegraded == nil {
+		return true
+	}
+	return *a.FailOnDegraded
 }
 
 func (t TriageConfig) ClassEnabled(class string) bool {
@@ -479,6 +502,12 @@ func (c *Config) Validate() error {
 	if c.Review.MinConfidence < 0 || c.Review.MinConfidence > 1 {
 		return fmt.Errorf("review.min_confidence: must be in [0,1]")
 	}
+	if c.Review.MaxFindingsPerFile < 0 {
+		return fmt.Errorf("review.max_findings_per_file: must be >= 0")
+	}
+	if c.Review.MaxFindingsTotal < 0 {
+		return fmt.Errorf("review.max_findings_total: must be >= 0")
+	}
 	if _, ok := validFailOn[c.Review.FailOn]; !ok {
 		return fmt.Errorf("review.fail_on: unknown value %q", c.Review.FailOn)
 	}
@@ -510,6 +539,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.validateVerify(); err != nil {
+		return err
+	}
+	if err := c.validateAggregate(); err != nil {
 		return err
 	}
 	return nil
@@ -601,6 +633,10 @@ func (c *Config) validateVerify() error {
 	if v.MinConfidence != nil && (*v.MinConfidence < 0 || *v.MinConfidence > 1) {
 		return fmt.Errorf("review.verify.min_confidence: must be in [0,1]")
 	}
+	return nil
+}
+
+func (c *Config) validateAggregate() error {
 	return nil
 }
 

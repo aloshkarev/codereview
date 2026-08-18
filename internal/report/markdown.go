@@ -29,10 +29,15 @@ func Markdown(r *Report) string {
 	b.WriteString(summaryMarker)
 	b.WriteByte('\n')
 	b.WriteString("# crev review\n\n")
+	writeHonestyBanner(&b, r)
 	b.WriteString(severityCountsLine(sorted))
 	b.WriteByte('\n')
 	if len(sorted) == 0 {
-		b.WriteString("no findings\n")
+		if r != nil && (r.Incomplete || r.Degraded) {
+			b.WriteString("no findings published; the review did not complete\n")
+		} else {
+			b.WriteString("no findings\n")
+		}
 	} else {
 		b.WriteString("| Severity | Path | Line | Rule | Title |\n")
 		b.WriteString("| --- | --- | --- | --- | --- |\n")
@@ -72,6 +77,23 @@ func severityCountsLine(findings []model.Finding) string {
 		parts = append(parts, fmt.Sprintf("%s: %d", s, counts[s]))
 	}
 	return strings.Join(parts, "  ")
+}
+
+func writeHonestyBanner(b *strings.Builder, r *Report) {
+	if r == nil {
+		return
+	}
+	if r.Incomplete || r.Degraded {
+		b.WriteString("## Incomplete review\n\n")
+		b.WriteString("This is not a clean review. The change was not fully examined.\n\n")
+		fmt.Fprintf(b, "%d of %d planned passes completed (%d failed, %d dropped).\n\n",
+			r.PassesCompleted, r.PassesPlanned, r.PassesFailed, r.PassesDropped)
+		return
+	}
+	if r.CappedTotal > 0 {
+		b.WriteString("## Capped review\n\n")
+		fmt.Fprintf(b, "%d verified finding(s) were withheld under configured caps.\n\n", r.CappedTotal)
+	}
 }
 
 func escapeCell(s string) string {

@@ -116,6 +116,15 @@ func BuildIndex(ctx gocontext.Context, repoRoot string, p *lang.Parser, opts Ind
 	return idx, nil
 }
 
+// EnclosingName is the innermost indexed symbol covering path:line.
+// Empty when the index is nil or the line has no enclosing definition.
+func (i *Index) EnclosingName(path string, line int) string {
+	if i == nil || path == "" || line < 1 {
+		return ""
+	}
+	return i.enclosing[lineKey{path: path, line: line}]
+}
+
 func collectFiles(ctx gocontext.Context, root string, p *lang.Parser, opts IndexOptions) ([]fileJob, []string, error) {
 	var jobs []fileJob
 	var diags []string

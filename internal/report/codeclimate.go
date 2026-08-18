@@ -20,7 +20,7 @@ type codeClimateLines struct {
 }
 
 func CodeClimate(r *Report) ([]byte, error) {
-	findings := findingsOf(r)
+	findings := renderFindings(r)
 	if err := requireNonEmptyRuleIDs(findings); err != nil {
 		return nil, err
 	}

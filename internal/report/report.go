@@ -24,6 +24,22 @@ type Stats struct {
 	Duration         time.Duration
 }
 
+const (
+	// HonestyIncompleteRuleID is the renderer-only issue emitted when the
+	// review did not fully examine the change. It is not a code finding
+	// and is never stored in Report.Findings (that would trip ExceedsGate).
+	HonestyIncompleteRuleID = "crev.review.incomplete"
+	HonestyCappedRuleID     = "crev.review.capped"
+	honestyPath             = ".crev/review"
+)
+
+// CappedFinding is a verified finding withheld by a per-file or total cap.
+// It is not a rejection: the finding was real and the summary must say so.
+type CappedFinding struct {
+	Finding model.Finding
+	Reason  string
+}
+
 type Report struct {
 	Findings    []model.Finding
 	Summary     string
@@ -33,6 +49,23 @@ type Report struct {
 	Stats       Stats
 	GeneratedAt time.Time
 	ToolVersion string
+
+	Degraded           bool
+	Incomplete         bool
+	SummaryFallback    bool
+	PassesPlanned      int
+	PassesCompleted    int
+	PassesFailed       int
+	PassesDropped      int
+	TriageDropped      int
+	UnconstrainedCalls int
+	VerifyDegraded     bool
+	ReviewDegraded     bool
+	CappedTotal        int
+	CappedByFile       map[string]int
+	Capped             []CappedFinding
+	Notes              []string
+	GateFailed         bool
 }
 
 func (r *Report) MaxSeverity() model.Severity {
@@ -60,6 +93,59 @@ func (r *Report) ExceedsGate(failOn string) bool {
 		return false
 	}
 	return r.MaxSeverity().Rank() >= sev.Rank()
+}
+
+// FailsCommitStatus is the CI gate T19 should use. ExceedsGate stays
+// findings-only. A degraded run fails when failOnDegraded is true so an
+// all-fail review cannot publish as success.
+func (r *Report) FailsCommitStatus(failOn string, failOnDegraded bool) bool {
+	if r == nil {
+		return false
+	}
+	if failOnDegraded && r.Degraded {
+		return true
+	}
+	return r.ExceedsGate(failOn)
+}
+
+func honestyFindings(r *Report) []model.Finding {
+	if r == nil {
+		return nil
+	}
+	if r.Incomplete || r.Degraded {
+		sev := model.SeverityMajor
+		if r.Incomplete {
+			sev = model.SeverityBlocker
+		}
+		title := honestyIncompleteTitle(r)
+		return []model.Finding{honestyFinding(HonestyIncompleteRuleID, title, sev)}
+	}
+	if r.CappedTotal > 0 {
+		title := fmt.Sprintf("crev withheld %d verified finding(s) under configured caps", r.CappedTotal)
+		return []model.Finding{honestyFinding(HonestyCappedRuleID, title, model.SeverityInfo)}
+	}
+	return nil
+}
+
+func honestyIncompleteTitle(r *Report) string {
+	return fmt.Sprintf("crev review incomplete: %d of %d planned passes completed; this is not a clean review",
+		r.PassesCompleted, r.PassesPlanned)
+}
+
+func honestyFinding(rule, title string, sev model.Severity) model.Finding {
+	return model.Finding{
+		RuleID:      rule,
+		Title:       title,
+		Description: title,
+		Severity:    sev,
+		Path:        honestyPath,
+		Line:        1,
+		Fingerprint: model.ComputeFingerprint(rule, honestyPath, title),
+	}
+}
+
+func renderFindings(r *Report) []model.Finding {
+	return append(honestyFindings(r), findingsOf(r)...)
 }
 
 func marshalJSON(v any) ([]byte, error) {

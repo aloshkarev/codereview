@@ -61,7 +61,7 @@ type sarifRegion struct {
 }
 
 func SARIF(r *Report) ([]byte, error) {
-	findings := findingsOf(r)
+	findings := renderFindings(r)
 	if err := requireNonEmptyRuleIDs(findings); err != nil {
 		return nil, err
 	}

@@ -367,6 +367,37 @@ func assertDecodedTool(t *testing.T, field string, tool decodedTool) {
 	}
 }
 
+func TestSASTIncompleteRunEmitsHonestyVulnerability(t *testing.T) {
+	r := &Report{
+		GeneratedAt:     sastGeneratedAt,
+		Degraded:        true,
+		Incomplete:      true,
+		PassesPlanned:   2,
+		PassesCompleted: 0,
+	}
+	doc := mustSAST(t, r, "15.2.1")
+	if doc.Scan.Status != "success" {
+		t.Errorf("scan.status = %q, want success so GitLab still ingests", doc.Scan.Status)
+	}
+	if len(doc.Vulnerabilities) == 0 {
+		t.Fatal("incomplete run rendered no vulnerabilities; looks like a clean scan")
+	}
+	found := false
+	for _, v := range doc.Vulnerabilities {
+		if v.ID == "" || len(v.Identifiers) == 0 {
+			t.Errorf("honesty vuln missing required fields: %+v", v)
+		}
+		for _, id := range v.Identifiers {
+			if id.Value == HonestyIncompleteRuleID {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Errorf("want identifier %s, got %+v", HonestyIncompleteRuleID, doc.Vulnerabilities)
+	}
+}
+
 func mustSAST(t *testing.T, r *Report, schema string) decodedSAST {
 	t.Helper()
 	raw, err := SAST(r, schema)

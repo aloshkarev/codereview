@@ -143,6 +143,25 @@ func TestSARIFFirstByteIsObjectNoBOM(t *testing.T) {
 	}
 }
 
+func TestSARIFIncompleteRunEmitsHonestyResult(t *testing.T) {
+	doc := mustSARIF(t, &Report{Degraded: true, Incomplete: true, PassesPlanned: 2, PassesCompleted: 0})
+	if len(doc.Runs) != 1 || len(doc.Runs[0].Results) == 0 {
+		t.Fatal("incomplete run rendered no SARIF results; looks like a clean scan")
+	}
+	found := false
+	for _, res := range doc.Runs[0].Results {
+		if res.RuleID == HonestyIncompleteRuleID {
+			found = true
+			if strings.TrimSpace(res.Message.Text) == "" {
+				t.Error("honesty result message is empty")
+			}
+		}
+	}
+	if !found {
+		t.Errorf("want ruleId %s, got %+v", HonestyIncompleteRuleID, doc.Runs[0].Results)
+	}
+}
+
 func mustSARIF(t *testing.T, r *Report) sarifDoc {
 	t.Helper()
 	raw, err := SARIF(r)

@@ -6,6 +6,7 @@ import (
 	revctx "gitlab.local/tools/codereview/internal/context"
 	"gitlab.local/tools/codereview/internal/llm"
 	"gitlab.local/tools/codereview/internal/model"
+	"gitlab.local/tools/codereview/internal/report"
 	"gitlab.local/tools/codereview/internal/rules"
 )
 
@@ -26,6 +27,9 @@ type State struct {
 	ReviewRun *ReviewRun
 	VerifyRun *VerifyRun
 	Notes     []string
+	Summary   string
+	Stats     report.Stats
+	Report    *report.Report
 }
 
 type PassOutcome string

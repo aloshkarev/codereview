@@ -167,6 +167,45 @@ func TestCodeClimateEmptyReportIsEmptyArrayNotNull(t *testing.T) {
 	}
 }
 
+func TestCodeClimateIncompleteRunEmitsHonestyIssue(t *testing.T) {
+	raw, err := CodeClimate(&Report{Degraded: true, Incomplete: true, PassesPlanned: 2, PassesCompleted: 0})
+	if err != nil {
+		t.Fatalf("CodeClimate: %v", err)
+	}
+	var issues []map[string]any
+	if err := json.Unmarshal(raw, &issues); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(issues) == 0 {
+		t.Fatal("incomplete run rendered an empty array; looks like a clean scan")
+	}
+	issue := issues[0]
+	if issue["check_name"] != HonestyIncompleteRuleID {
+		t.Errorf("check_name = %v, want %s", issue["check_name"], HonestyIncompleteRuleID)
+	}
+	for _, key := range []string{"description", "check_name", "fingerprint", "severity"} {
+		s, _ := issue[key].(string)
+		if s == "" {
+			t.Errorf("%s is empty", key)
+		}
+	}
+	loc, _ := issue["location"].(map[string]any)
+	if loc == nil {
+		t.Fatal("location is missing")
+	}
+	if _, ok := loc["path"].(string); !ok || loc["path"] == "" {
+		t.Error("location.path is empty")
+	}
+	lines, _ := loc["lines"].(map[string]any)
+	begin, _ := lines["begin"].(float64)
+	if begin < 1 {
+		t.Errorf("location.lines.begin = %v, want a positive integer", lines["begin"])
+	}
+	if issue["severity"] != "blocker" {
+		t.Errorf("severity = %v, want blocker so an all-fail cannot look clean", issue["severity"])
+	}
+}
+
 func TestCodeClimateZeroLineRendersBeginOne(t *testing.T) {
 	r := &Report{Findings: []model.Finding{
 		testFinding("r", "a.go", "t", model.SeverityInfo, 0),

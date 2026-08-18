@@ -71,3 +71,26 @@ func TestExceedsGateUnparseableIsFalse(t *testing.T) {
 		t.Error(`ExceedsGate("not-a-severity") = true, want false`)
 	}
 }
+
+func TestFailsCommitStatusCleanDegradedAndThreshold(t *testing.T) {
+	clean := &Report{}
+	if clean.FailsCommitStatus("critical", true) {
+		t.Error("clean report must not fail the commit status")
+	}
+	hot := &Report{Findings: []model.Finding{
+		testFinding("a", "a.go", "blocker", model.SeverityBlocker, 1),
+	}}
+	if !hot.FailsCommitStatus("critical", false) {
+		t.Error("blocker must fail fail_on=critical even when failOnDegraded is false")
+	}
+	degraded := &Report{Degraded: true}
+	if !degraded.FailsCommitStatus("critical", true) {
+		t.Error("degraded empty report must fail when failOnDegraded is true")
+	}
+	if degraded.FailsCommitStatus("critical", false) {
+		t.Error("degraded empty report must not fail when failOnDegraded is false")
+	}
+	if degraded.ExceedsGate("critical") {
+		t.Error("ExceedsGate must ignore Degraded")
+	}
+}
