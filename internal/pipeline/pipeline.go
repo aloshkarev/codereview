@@ -24,6 +24,7 @@ type State struct {
 	Final     []model.Finding
 	Plan      *Plan
 	ReviewRun *ReviewRun
+	VerifyRun *VerifyRun
 	Notes     []string
 }
 
@@ -65,6 +66,23 @@ type ReviewRun struct {
 	Degraded bool          `json:"degraded"`
 	Notes    []string      `json:"notes,omitempty"`
 	Usage    llm.Usage     `json:"usage"`
+}
+
+// Rejection is one dropped candidate. Reasons are stable machine-readable
+// tokens so an operator can tell a line-out-of-range from a span mismatch.
+type Rejection struct {
+	Finding model.Finding `json:"finding"`
+	Stage   string        `json:"stage"`
+	Reasons []string      `json:"reasons"`
+}
+
+// VerifyRun is the T15 record: every rejection, critic degradation, and
+// usage. Survivors live on State.LLM with Verified=true.
+type VerifyRun struct {
+	Rejections []Rejection `json:"rejections"`
+	Degraded   bool        `json:"degraded"`
+	Notes      []string    `json:"notes,omitempty"`
+	Usage      llm.Usage   `json:"usage"`
 }
 
 // HunkRef identifies one hunk in a ChangeSet. Field order is the identity.

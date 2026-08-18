@@ -118,6 +118,18 @@ type Review struct {
 	Packs              map[string]PackConfig `yaml:"packs"`
 	Triage             TriageConfig          `yaml:"triage"`
 	Executor           ExecutorConfig        `yaml:"executor"`
+	Verify             VerifyConfig          `yaml:"verify"`
+}
+
+// VerifyConfig is the T15 overlay. Pointers preserve omitted vs explicit zero
+// (Task 10): a confidence floor of 0 and a proximity of 0 are operator choices.
+type VerifyConfig struct {
+	MaxConcurrency     *int      `yaml:"max_concurrency"`
+	CriticTimeout      *Duration `yaml:"critic_timeout"`
+	DedupProximity     *int      `yaml:"dedup_proximity"`
+	KeepOnUnusable     *bool     `yaml:"keep_on_unusable"`
+	UnconstrainedFloor *float64  `yaml:"unconstrained_floor"`
+	MinConfidence      *float64  `yaml:"min_confidence"`
 }
 
 // TriageConfig is the T12 overlay. Pointers preserve omitted vs explicit zero
@@ -145,10 +157,14 @@ type ExecutorConfig struct {
 }
 
 const (
-	DefaultTriageMaxPasses        = 80
-	DefaultTriageMaxConcurrency   = 4
-	DefaultExecutorMaxConcurrency = 2
-	DefaultExecutorPassTimeout    = 90 * time.Second
+	DefaultTriageMaxPasses          = 80
+	DefaultTriageMaxConcurrency     = 4
+	DefaultExecutorMaxConcurrency   = 2
+	DefaultExecutorPassTimeout      = 90 * time.Second
+	DefaultVerifyMaxConcurrency     = 4
+	DefaultVerifyCriticTimeout      = 60 * time.Second
+	DefaultVerifyDedupProximity     = 2
+	DefaultVerifyUnconstrainedFloor = 0.8
 )
 
 func (t TriageConfig) PassCap() int {
@@ -184,6 +200,50 @@ func (e ExecutorConfig) Timeout() time.Duration {
 		return DefaultExecutorPassTimeout
 	}
 	return time.Duration(*e.PassTimeout)
+}
+
+func (v VerifyConfig) Concurrency() int {
+	if v.MaxConcurrency == nil {
+		return DefaultVerifyMaxConcurrency
+	}
+	return *v.MaxConcurrency
+}
+
+func (v VerifyConfig) Timeout() time.Duration {
+	if v.CriticTimeout == nil {
+		return DefaultVerifyCriticTimeout
+	}
+	return time.Duration(*v.CriticTimeout)
+}
+
+func (v VerifyConfig) Proximity() int {
+	if v.DedupProximity == nil {
+		return DefaultVerifyDedupProximity
+	}
+	return *v.DedupProximity
+}
+
+func (v VerifyConfig) KeepFindingOnUnusable() bool {
+	if v.KeepOnUnusable == nil {
+		return true
+	}
+	return *v.KeepOnUnusable
+}
+
+func (v VerifyConfig) UnconstrainedMin() float64 {
+	if v.UnconstrainedFloor == nil {
+		return DefaultVerifyUnconstrainedFloor
+	}
+	return *v.UnconstrainedFloor
+}
+
+// ConfidenceFloor returns the verify overlay when set (including explicit 0),
+// otherwise the review-level floor passed in.
+func (v VerifyConfig) ConfidenceFloor(reviewMin float64) float64 {
+	if v.MinConfidence == nil {
+		return reviewMin
+	}
+	return *v.MinConfidence
 }
 
 func (t TriageConfig) ClassEnabled(class string) bool {
@@ -449,6 +509,9 @@ func (c *Config) Validate() error {
 	if err := c.validateExecutor(); err != nil {
 		return err
 	}
+	if err := c.validateVerify(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -517,6 +580,26 @@ func (c *Config) validateExecutor() error {
 	}
 	if e.PassTimeout != nil && *e.PassTimeout <= 0 {
 		return fmt.Errorf("review.executor.pass_timeout: must be positive")
+	}
+	return nil
+}
+
+func (c *Config) validateVerify() error {
+	v := c.Review.Verify
+	if v.MaxConcurrency != nil && *v.MaxConcurrency <= 0 {
+		return fmt.Errorf("review.verify.max_concurrency: must be positive")
+	}
+	if v.CriticTimeout != nil && *v.CriticTimeout <= 0 {
+		return fmt.Errorf("review.verify.critic_timeout: must be positive")
+	}
+	if v.DedupProximity != nil && *v.DedupProximity < 0 {
+		return fmt.Errorf("review.verify.dedup_proximity: must be >= 0")
+	}
+	if v.UnconstrainedFloor != nil && (*v.UnconstrainedFloor < 0 || *v.UnconstrainedFloor > 1) {
+		return fmt.Errorf("review.verify.unconstrained_floor: must be in [0,1]")
+	}
+	if v.MinConfidence != nil && (*v.MinConfidence < 0 || *v.MinConfidence > 1) {
+		return fmt.Errorf("review.verify.min_confidence: must be in [0,1]")
 	}
 	return nil
 }

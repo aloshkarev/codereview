@@ -236,6 +236,24 @@ review:
   executor:
     max_concurrency: 2
     pass_timeout: 90s
+  # Verification stage (T15). Grounding is deterministic. The critic runs
+  # under llm.roles.critic. Pointers: omitted uses the defaults below;
+  # explicit 0 is distinct where it is meaningful.
+  # omitted max_concurrency is 4; explicit 0 is rejected.
+  # omitted critic_timeout is 60s; explicit 0s is rejected.
+  # omitted dedup_proximity is 2; explicit 0 means same-line only.
+  # omitted keep_on_unusable is true (keep the finding, mark Degraded).
+  # explicit false drops findings when the critic is unusable or down.
+  # omitted unconstrained_floor is 0.8; explicit 0 disables the extra
+  # floor for schema-unconstrained (TierExtract) findings.
+  # omitted min_confidence uses review.min_confidence; explicit 0 is a
+  # valid operator choice and is not treated as "use the default".
+  verify:
+    max_concurrency: 4
+    critic_timeout: 60s
+    dedup_proximity: 2
+    keep_on_unusable: true
+    unconstrained_floor: 0.8
   # Pack identifiers are the embedded registry (risk class, optionally
   # qualified as class.language). Unknown keys are a validation error so a
   # typo cannot silently leave a pack running. Omitted entries stay enabled.
