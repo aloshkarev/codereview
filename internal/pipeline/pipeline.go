@@ -4,24 +4,63 @@ import (
 	"context"
 
 	revctx "gitlab.local/tools/codereview/internal/context"
+	"gitlab.local/tools/codereview/internal/llm"
 	"gitlab.local/tools/codereview/internal/model"
 	"gitlab.local/tools/codereview/internal/rules"
 )
 
-// Stage is one pipeline step. T14+ will add more implementations.
+// Stage is one pipeline step. Review is T14; T15+ add more implementations.
 type Stage interface {
 	Name() string
 	Run(ctx context.Context, st *State) error
 }
 
 // State is the shared pipeline bag. Triage writes Plan and never findings.
+// Review writes candidate LLM findings and ReviewRun; it does not verify.
 type State struct {
-	Change   *model.ChangeSet
-	Analyzer []model.Finding
-	LLM      []model.Finding
-	Final    []model.Finding
-	Plan     *Plan
-	Notes    []string
+	Change    *model.ChangeSet
+	Analyzer  []model.Finding
+	LLM       []model.Finding
+	Final     []model.Finding
+	Plan      *Plan
+	ReviewRun *ReviewRun
+	Notes     []string
+}
+
+type PassOutcome string
+
+const (
+	OutcomeOK            PassOutcome = "ok"
+	OutcomeSchemaInvalid PassOutcome = "schema_invalid"
+	OutcomeTimeout       PassOutcome = "timeout"
+	OutcomeCancelled     PassOutcome = "cancelled"
+	OutcomeError         PassOutcome = "error"
+	OutcomePanic         PassOutcome = "panic"
+	OutcomeDropped       PassOutcome = "dropped"
+)
+
+type PassRecord struct {
+	Pass             Pass             `json:"pass"`
+	Outcome          PassOutcome      `json:"outcome"`
+	Ran              bool             `json:"ran"`
+	Findings         int              `json:"findings"`
+	Usage            llm.Usage        `json:"usage"`
+	Unconstrained    bool             `json:"unconstrained"`
+	Tier             llm.Tier         `json:"tier,omitempty"`
+	ContextFreshness revctx.Freshness `json:"context_freshness"`
+	Reason           string           `json:"reason,omitempty"`
+}
+
+// ReviewRun is the complete per-run record: every planned pass, every
+// triage drop, and whether the plan was already degraded. A fully-failed
+// review still produces this object so an operator can see that nothing
+// was examined.
+type ReviewRun struct {
+	Records  []PassRecord  `json:"records"`
+	Dropped  []DroppedPass `json:"dropped,omitempty"`
+	Degraded bool          `json:"degraded"`
+	Notes    []string      `json:"notes,omitempty"`
+	Usage    llm.Usage     `json:"usage"`
 }
 
 // HunkRef identifies one hunk in a ChangeSet. Field order is the identity.

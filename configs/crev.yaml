@@ -225,6 +225,17 @@ review:
     # classes:
     #   performance:
     #     enabled: false
+  # Review-pass executor (T14). Distinct from triage.max_concurrency:
+  # these calls are long completions against one local vLLM instance.
+  # omitted max_concurrency is 2; explicit 0 is rejected.
+  # omitted pass_timeout is 90s; explicit 0s is rejected.
+  # No pass-level LLM retry: internal/llm already retries transport
+  # (max_retries) and schema (schema_retries). A third layer would
+  # multiply stalls. Per-pass timeout bounds each call to the caller's
+  # context.
+  executor:
+    max_concurrency: 2
+    pass_timeout: 90s
   # Pack identifiers are the embedded registry (risk class, optionally
   # qualified as class.language). Unknown keys are a validation error so a
   # typo cannot silently leave a pack running. Omitted entries stay enabled.

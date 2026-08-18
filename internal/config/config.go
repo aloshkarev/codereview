@@ -117,6 +117,7 @@ type Review struct {
 	MaxHunkLines       int                   `yaml:"max_hunk_lines"`
 	Packs              map[string]PackConfig `yaml:"packs"`
 	Triage             TriageConfig          `yaml:"triage"`
+	Executor           ExecutorConfig        `yaml:"executor"`
 }
 
 // TriageConfig is the T12 overlay. Pointers preserve omitted vs explicit zero
@@ -133,9 +134,21 @@ type TriageClassConfig struct {
 	Enabled *bool `yaml:"enabled"`
 }
 
+// ExecutorConfig is the T14 overlay for the review-pass worker pool.
+// Pointers preserve omitted vs explicit zero (Task 10). Distinct from
+// triage.max_concurrency: these calls are long completions against one
+// local vLLM instance. There is no pass-level retry field; internal/llm
+// already retries transport and schema failures.
+type ExecutorConfig struct {
+	MaxConcurrency *int      `yaml:"max_concurrency"`
+	PassTimeout    *Duration `yaml:"pass_timeout"`
+}
+
 const (
-	DefaultTriageMaxPasses      = 80
-	DefaultTriageMaxConcurrency = 4
+	DefaultTriageMaxPasses        = 80
+	DefaultTriageMaxConcurrency   = 4
+	DefaultExecutorMaxConcurrency = 2
+	DefaultExecutorPassTimeout    = 90 * time.Second
 )
 
 func (t TriageConfig) PassCap() int {
@@ -157,6 +170,20 @@ func (t TriageConfig) Concurrency() int {
 		return DefaultTriageMaxConcurrency
 	}
 	return *t.MaxConcurrency
+}
+
+func (e ExecutorConfig) Concurrency() int {
+	if e.MaxConcurrency == nil {
+		return DefaultExecutorMaxConcurrency
+	}
+	return *e.MaxConcurrency
+}
+
+func (e ExecutorConfig) Timeout() time.Duration {
+	if e.PassTimeout == nil {
+		return DefaultExecutorPassTimeout
+	}
+	return time.Duration(*e.PassTimeout)
 }
 
 func (t TriageConfig) ClassEnabled(class string) bool {
@@ -419,6 +446,9 @@ func (c *Config) Validate() error {
 	if err := c.validateTriage(); err != nil {
 		return err
 	}
+	if err := c.validateExecutor(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -476,6 +506,17 @@ func (c *Config) validateTriage() error {
 		if _, ok := known[id]; !ok {
 			return fmt.Errorf("review.triage.classes: unknown risk class %q", id)
 		}
+	}
+	return nil
+}
+
+func (c *Config) validateExecutor() error {
+	e := c.Review.Executor
+	if e.MaxConcurrency != nil && *e.MaxConcurrency <= 0 {
+		return fmt.Errorf("review.executor.max_concurrency: must be positive")
+	}
+	if e.PassTimeout != nil && *e.PassTimeout <= 0 {
+		return fmt.Errorf("review.executor.pass_timeout: must be positive")
 	}
 	return nil
 }

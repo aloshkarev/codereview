@@ -37,4 +37,8 @@ type Finding struct {
 	Fingerprint string
 	Verified    bool
 	VerifyNotes []string
+	// ContextFreshness is the label of the context pack handed to the
+	// producing review pass. Empty for analyzer findings. T15 must not
+	// raise confidence when this is not "fresh".
+	ContextFreshness string
 }
