@@ -1,10 +1,12 @@
 package lang
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"gitlab.local/tools/codereview/internal/model"
@@ -76,6 +78,10 @@ func TestDefinitionsCPP(t *testing.T) {
 		{Name: "twice", Kind: SymbolFunction, StartLine: 27, EndLine: 30, SigPrefix: "template <typename T>"},
 		{Name: "scale", Kind: SymbolFunction, StartLine: 32, EndLine: 34, SigPrefix: "int scale(int n) {"},
 		{Name: "main", Kind: SymbolFunction, StartLine: 38, EndLine: 43, SigPrefix: "int main() {"},
+		{Name: "Box", Kind: SymbolType, StartLine: 45, EndLine: 48, SigPrefix: "class Box {"},
+		{Name: "side", Kind: SymbolField, StartLine: 47, EndLine: 47, SigPrefix: "int side;"},
+		{Name: "volume", Kind: SymbolMethod, StartLine: 50, EndLine: 52, Receiver: "Box", SigPrefix: "int Box::volume() {"},
+		{Name: "perimeter", Kind: SymbolMethod, StartLine: 54, EndLine: 56, Receiver: "geom::Rect", SigPrefix: "int geom::Rect::perimeter() const {"},
 	}
 	assertSymbols(t, "cpp/sample.cpp", got, want)
 }
@@ -224,20 +230,120 @@ func TestCloseIsIdempotent(t *testing.T) {
 	p.Close()
 }
 
-func TestDefinitionsConcurrent(t *testing.T) {
-	p := newTestParser(t)
-	src := fixtureBytes(t, "go/sample.go")
-	errCh := make(chan error, 8)
-	for i := 0; i < 8; i++ {
-		go func() {
-			_, err := p.Definitions(model.LangGo, "go/sample.go", src)
-			errCh <- err
-		}()
+func TestDefinitionsAfterClose(t *testing.T) {
+	p := NewParser()
+	src := []byte("package p\n\nfunc F() {}\n")
+	got, err := p.Definitions(model.LangGo, "p.go", src)
+	if err != nil {
+		t.Fatalf("Definitions before Close: %v", err)
 	}
-	for i := 0; i < 8; i++ {
-		if err := <-errCh; err != nil {
-			t.Fatalf("concurrent Definitions: %v", err)
+	if len(got) != 1 || got[0].Name != "F" {
+		t.Fatalf("pre-Close symbols = %#v, want function F", got)
+	}
+	p.Close()
+	p.Close()
+	_, err = p.Definitions(model.LangGo, "p.go", src)
+	if err == nil {
+		t.Fatal("Definitions after Close: want error, got nil")
+	}
+	if !strings.Contains(err.Error(), "closed") {
+		t.Errorf("error %q does not say the parser is closed", err)
+	}
+}
+
+func TestConcurrentDefinitionsAndEnclosing(t *testing.T) {
+	p := newTestParser(t)
+	type langCase struct {
+		lang        model.Language
+		rel         string
+		src         []byte
+		defs        []wantSymbol
+		encloseLine int
+		encloseName string
+		encloseKind SymbolKind
+		encloseRecv string
+	}
+	cases := []langCase{
+		{
+			lang: model.LangC, rel: "c/sample.c", src: fixtureBytes(t, "c/sample.c"),
+			defs: []wantSymbol{
+				{Name: "add", Kind: SymbolFunction, StartLine: 18, EndLine: 21},
+				{Name: "main", Kind: SymbolFunction, StartLine: 29, EndLine: 40},
+			},
+			encloseLine: 20, encloseName: "add", encloseKind: SymbolFunction,
+		},
+		{
+			lang: model.LangCPP, rel: "cpp/sample.cpp", src: fixtureBytes(t, "cpp/sample.cpp"),
+			defs: []wantSymbol{
+				{Name: "area", Kind: SymbolMethod, StartLine: 13, EndLine: 15},
+				{Name: "volume", Kind: SymbolMethod, StartLine: 50, EndLine: 52, Receiver: "Box"},
+				{Name: "perimeter", Kind: SymbolMethod, StartLine: 54, EndLine: 56, Receiver: "geom::Rect"},
+			},
+			encloseLine: 51, encloseName: "volume", encloseKind: SymbolMethod, encloseRecv: "Box",
+		},
+		{
+			lang: model.LangRust, rel: "rust/sample.rs", src: fixtureBytes(t, "rust/sample.rs"),
+			defs: []wantSymbol{
+				{Name: "add", Kind: SymbolMethod, StartLine: 21, EndLine: 23, Receiver: "Counter"},
+				{Name: "total", Kind: SymbolFunction, StartLine: 30, EndLine: 33},
+			},
+			encloseLine: 22, encloseName: "add", encloseKind: SymbolMethod, encloseRecv: "Counter",
+		},
+		{
+			lang: model.LangGo, rel: "go/sample.go", src: fixtureBytes(t, "go/sample.go"),
+			defs: []wantSymbol{
+				{Name: "Point", Kind: SymbolType, StartLine: 13, EndLine: 16},
+				{Name: "Sum", Kind: SymbolMethod, StartLine: 18, EndLine: 21, Receiver: "Point"},
+			},
+			encloseLine: 20, encloseName: "Sum", encloseKind: SymbolMethod, encloseRecv: "Point",
+		},
+		{
+			lang: model.LangPython, rel: "python/sample.py", src: fixtureBytes(t, "python/sample.py"),
+			defs: []wantSymbol{
+				{Name: "Counter", Kind: SymbolType, StartLine: 9, EndLine: 14},
+				{Name: "add", Kind: SymbolMethod, StartLine: 13, EndLine: 14},
+			},
+			encloseLine: 14, encloseName: "add", encloseKind: SymbolMethod,
+		},
+	}
+
+	const workers = 16
+	errCh := make(chan error, workers*len(cases))
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		for _, tc := range cases {
+			wg.Add(1)
+			go func(tc langCase) {
+				defer wg.Done()
+				got, err := p.Definitions(tc.lang, tc.rel, tc.src)
+				if err != nil {
+					errCh <- fmt.Errorf("%s Definitions: %w", tc.lang, err)
+					return
+				}
+				if err := missingSymbols(got, tc.defs); err != nil {
+					errCh <- fmt.Errorf("%s Definitions: %w", tc.lang, err)
+					return
+				}
+				sym, ok, err := p.EnclosingDefinition(tc.lang, tc.rel, tc.src, tc.encloseLine)
+				if err != nil {
+					errCh <- fmt.Errorf("%s EnclosingDefinition: %w", tc.lang, err)
+					return
+				}
+				if !ok {
+					errCh <- fmt.Errorf("%s EnclosingDefinition(%d): no symbol", tc.lang, tc.encloseLine)
+					return
+				}
+				if sym.Name != tc.encloseName || sym.Kind != tc.encloseKind || sym.Receiver != tc.encloseRecv {
+					errCh <- fmt.Errorf("%s EnclosingDefinition(%d) = %s (%s) recv=%q, want %s (%s) recv=%q",
+						tc.lang, tc.encloseLine, sym.Name, sym.Kind, sym.Receiver, tc.encloseName, tc.encloseKind, tc.encloseRecv)
+				}
+			}(tc)
 		}
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
 	}
 }
 
@@ -289,4 +395,27 @@ func formatWant(want []wantSymbol) string {
 		parts = append(parts, s.Name+":"+string(s.Kind))
 	}
 	return strings.Join(parts, ", ")
+}
+
+func missingSymbols(got []Symbol, want []wantSymbol) error {
+	byName := make(map[string]Symbol, len(got))
+	for _, s := range got {
+		byName[s.Name] = s
+	}
+	for _, w := range want {
+		g, ok := byName[w.Name]
+		if !ok {
+			return fmt.Errorf("missing %s (%s) in %s", w.Name, w.Kind, formatSymbols(got))
+		}
+		if g.Kind != w.Kind {
+			return fmt.Errorf("%s Kind = %q, want %q", w.Name, g.Kind, w.Kind)
+		}
+		if w.StartLine != 0 && (g.StartLine != w.StartLine || g.EndLine != w.EndLine) {
+			return fmt.Errorf("%s lines = %d-%d, want %d-%d", w.Name, g.StartLine, g.EndLine, w.StartLine, w.EndLine)
+		}
+		if g.Receiver != w.Receiver {
+			return fmt.Errorf("%s Receiver = %q, want %q", w.Name, g.Receiver, w.Receiver)
+		}
+	}
+	return nil
 }

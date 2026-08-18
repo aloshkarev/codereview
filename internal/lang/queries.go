@@ -46,6 +46,10 @@ const queryCPP = `
   declarator: (function_declarator
     declarator: (identifier) @name)) @def
 
+(function_definition
+  declarator: (function_declarator
+    declarator: (qualified_identifier) @name)) @def
+
 (field_declaration
   declarator: (field_identifier) @name) @def
 

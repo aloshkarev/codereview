@@ -15,48 +15,64 @@ import (
 )
 
 type langState struct {
-	parser *ts.Parser
-	query  *ts.Query
+	language *ts.Language
+	query    *ts.Query
+	idle     []*ts.Parser
 }
 
 // Parser extracts definitions and identifiers using tree-sitter.
 //
-// It is safe for concurrent use. A single tree-sitter Parser is not safe
-// for concurrent Parse calls, so all Parse and query work is serialized by
-// mu. One ts.Parser (and compiled query) is cached per language rather
-// than allocating a parser per goroutine, which keeps C heap usage bounded
-// and matches the required per-language cache.
+// It is safe for concurrent use: Definitions, EnclosingDefinition and
+// ReferencedIdentifiers may run in parallel across goroutines. Each call
+// borrows its own ts.Parser from a per-language free-list (an idle slice
+// guarded by mu) so workers do not serialize on a single Parse. Cached
+// *ts.Language values are shared: the C API takes const TSLanguage* and
+// native grammars are immutable static tables (ts_language_copy is a
+// pointer return except for WASM). Compiled queries are shared; each call
+// allocates its own QueryCursor. mu guards only cache population, the
+// free-list, and Close. Close is idempotent, waits for in-flight calls,
+// then closes every idle parser and query. After Close, parse methods
+// return an error.
 type Parser struct {
-	mu     sync.Mutex
-	closed bool
-	langs  map[model.Language]*langState
+	mu       sync.Mutex
+	closed   bool
+	langs    map[model.Language]*langState
+	inFlight sync.WaitGroup
 }
 
 func NewParser() *Parser {
 	return &Parser{langs: make(map[model.Language]*langState)}
 }
 
-// Close releases every cached tree-sitter Parser and Query. It is safe to
-// call more than once. Trees and query cursors created by in-flight methods
-// are closed by those methods; Close must not race them, which is why mu
-// covers the whole parse-and-query critical section.
+// Close releases every cached query and idle tree-sitter Parser. It is
+// safe to call more than once. In-flight methods finish against live
+// parsers and queries; Close waits for them, and a parser returned after
+// Close is closed instead of being put back on the free-list.
 func (p *Parser) Close() {
 	if p == nil {
 		return
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closed {
+		p.mu.Unlock()
 		return
 	}
 	p.closed = true
+	p.mu.Unlock()
+	p.inFlight.Wait()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	for _, st := range p.langs {
 		if st.query != nil {
 			st.query.Close()
 		}
-		if st.parser != nil {
-			st.parser.Close()
+		for i, parser := range st.idle {
+			if parser != nil {
+				parser.Close()
+			}
+			st.idle[i] = nil
 		}
+		st.idle = nil
 	}
 	p.langs = nil
 }
@@ -82,17 +98,11 @@ func (p *Parser) state(lang model.Language) (*langState, error) {
 	if err != nil {
 		return nil, err
 	}
-	parser := ts.NewParser()
-	if err := parser.SetLanguage(tsLang); err != nil {
-		parser.Close()
-		return nil, fmt.Errorf("set language %s: %w", lang, err)
-	}
 	query, qerr := ts.NewQuery(tsLang, src)
 	if qerr != nil {
-		parser.Close()
 		return nil, fmt.Errorf("compile %s query: %w", lang, qerr)
 	}
-	st := &langState{parser: parser, query: query}
+	st := &langState{language: tsLang, query: query}
 	p.langs[lang] = st
 	return st, nil
 }
@@ -119,17 +129,68 @@ func newTSLanguage(lang model.Language) (*ts.Language, error) {
 	return ptr, nil
 }
 
-func (p *Parser) parseLocked(lang model.Language, src []byte) (*ts.Tree, *langState, error) {
+// acquire borrows a parser for lang. The caller must Close the Tree
+// derived from it before release; returning a parser while its Tree is
+// still in use is forbidden.
+func (p *Parser) acquire(lang model.Language) (*langState, *ts.Parser, error) {
+	p.mu.Lock()
 	if p.closed {
+		p.mu.Unlock()
 		return nil, nil, fmt.Errorf("parser is closed")
 	}
 	st, err := p.state(lang)
 	if err != nil {
+		p.mu.Unlock()
 		return nil, nil, err
 	}
-	tree := st.parser.Parse(src, nil)
-	if tree == nil {
-		return nil, nil, fmt.Errorf("parse %s: tree-sitter returned nil tree", lang)
+	var parser *ts.Parser
+	if n := len(st.idle); n > 0 {
+		parser = st.idle[n-1]
+		st.idle[n-1] = nil
+		st.idle = st.idle[:n-1]
 	}
-	return tree, st, nil
+	tsLang := st.language
+	p.inFlight.Add(1)
+	p.mu.Unlock()
+
+	if parser != nil {
+		return st, parser, nil
+	}
+	parser = ts.NewParser()
+	if err := parser.SetLanguage(tsLang); err != nil {
+		parser.Close()
+		p.inFlight.Done()
+		return nil, nil, fmt.Errorf("set language %s: %w", lang, err)
+	}
+	return st, parser, nil
+}
+
+func (p *Parser) release(st *langState, parser *ts.Parser) {
+	if parser == nil {
+		return
+	}
+	p.mu.Lock()
+	closed := p.closed
+	if !closed && st != nil {
+		st.idle = append(st.idle, parser)
+		parser = nil
+	}
+	p.mu.Unlock()
+	if parser != nil {
+		parser.Close()
+	}
+	p.inFlight.Done()
+}
+
+func (p *Parser) parse(lang model.Language, src []byte) (*ts.Tree, *langState, *ts.Parser, error) {
+	st, parser, err := p.acquire(lang)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	tree := parser.Parse(src, nil)
+	if tree == nil {
+		p.release(st, parser)
+		return nil, nil, nil, fmt.Errorf("parse %s: tree-sitter returned nil tree", lang)
+	}
+	return tree, st, parser, nil
 }

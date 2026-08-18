@@ -8,6 +8,38 @@ import (
 	"gitlab.local/tools/codereview/internal/model"
 )
 
+func TestEnclosingDefinitionOutOfLineCPP(t *testing.T) {
+	p := newTestParser(t)
+	src := fixtureBytes(t, "cpp/sample.cpp")
+	cases := []struct {
+		line  int
+		name  string
+		recv  string
+		kind  SymbolKind
+		start int
+		end   int
+	}{
+		{51, "volume", "Box", SymbolMethod, 50, 52},
+		{55, "perimeter", "geom::Rect", SymbolMethod, 54, 56},
+	}
+	for _, tc := range cases {
+		sym, ok, err := p.EnclosingDefinition(model.LangCPP, "cpp/sample.cpp", src, tc.line)
+		if err != nil {
+			t.Fatalf("EnclosingDefinition line %d: %v", tc.line, err)
+		}
+		if !ok {
+			t.Fatalf("line %d: expected enclosing out-of-line method %s", tc.line, tc.name)
+		}
+		if sym.Name != tc.name || sym.Kind != tc.kind || sym.Receiver != tc.recv {
+			t.Errorf("line %d: got %s (%s) recv=%q, want %s (%s) recv=%q",
+				tc.line, sym.Name, sym.Kind, sym.Receiver, tc.name, tc.kind, tc.recv)
+		}
+		if sym.StartLine != tc.start || sym.EndLine != tc.end {
+			t.Errorf("line %d: %s range %d-%d, want %d-%d", tc.line, tc.name, sym.StartLine, sym.EndLine, tc.start, tc.end)
+		}
+	}
+}
+
 func TestEnclosingDefinitionInnermostCPP(t *testing.T) {
 	p := newTestParser(t)
 	src := fixtureBytes(t, "cpp/sample.cpp")

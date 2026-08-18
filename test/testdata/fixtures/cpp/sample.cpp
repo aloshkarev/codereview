@@ -41,3 +41,16 @@ int main() {
   r.grow(1);
   return geom::scale(r.area());
 }
+
+class Box {
+ public:
+  int side;
+};
+
+int Box::volume() {
+  return side * side * side;
+}
+
+int geom::Rect::perimeter() const {
+  return 2 * (width + height_);
+}

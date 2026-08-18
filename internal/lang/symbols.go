@@ -13,13 +13,14 @@ func (p *Parser) Definitions(lang model.Language, path string, src []byte) ([]Sy
 	if !p.Supported(lang) {
 		return nil, unsupported(lang)
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	tree, st, err := p.parseLocked(lang, src)
+	tree, st, parser, err := p.parse(lang, src)
 	if err != nil {
 		return nil, err
 	}
-	defer tree.Close()
+	defer func() {
+		tree.Close()
+		p.release(st, parser)
+	}()
 	return extractDefs(st, tree, lang, path, src)
 }
 
@@ -27,13 +28,14 @@ func (p *Parser) EnclosingDefinition(lang model.Language, path string, src []byt
 	if !p.Supported(lang) {
 		return Symbol{}, false, unsupported(lang)
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	tree, st, err := p.parseLocked(lang, src)
+	tree, st, parser, err := p.parse(lang, src)
 	if err != nil {
 		return Symbol{}, false, err
 	}
-	defer tree.Close()
+	defer func() {
+		tree.Close()
+		p.release(st, parser)
+	}()
 	syms, err := extractDefs(st, tree, lang, path, src)
 	if err != nil {
 		return Symbol{}, false, err
@@ -56,13 +58,14 @@ func (p *Parser) ReferencedIdentifiers(lang model.Language, src []byte, startLin
 	if !p.Supported(lang) {
 		return nil, unsupported(lang)
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	tree, _, err := p.parseLocked(lang, src)
+	tree, st, parser, err := p.parse(lang, src)
 	if err != nil {
 		return nil, err
 	}
-	defer tree.Close()
+	defer func() {
+		tree.Close()
+		p.release(st, parser)
+	}()
 	kw := keywordSet(lang)
 	found := make(map[string]struct{})
 	collectIdents(tree.RootNode(), src, startLine, endLine, kw, found)
@@ -124,6 +127,14 @@ func extractDefs(st *langState, tree *ts.Tree, lang model.Language, path string,
 		}
 		span := definitionSpan(defNode)
 		name := nameNode.Utf8Text(src)
+		recv := ""
+		if haveRecv {
+			recv = strings.TrimPrefix(recvNode.Utf8Text(src), "*")
+		} else if nameNode.Kind() == "qualified_identifier" {
+			name, recv = cppQualifiedParts(&nameNode, src)
+		} else {
+			recv = rustImplReceiver(&defNode, src)
+		}
 		if name == "" {
 			continue
 		}
@@ -132,12 +143,6 @@ func extractDefs(st *langState, tree *ts.Tree, lang model.Language, path string,
 			continue
 		}
 		start, end := nodeLines(&span)
-		recv := ""
-		if haveRecv {
-			recv = strings.TrimPrefix(recvNode.Utf8Text(src), "*")
-		} else {
-			recv = rustImplReceiver(&defNode, src)
-		}
 		seen[defNode.Id()] = struct{}{}
 		out = append(out, Symbol{
 			Name:      name,
@@ -236,7 +241,55 @@ func memberFunctionDeclarator(def *ts.Node) bool {
 		return false
 	}
 	inner := decl.ChildByFieldName("declarator")
-	return inner != nil && inner.Kind() == "field_identifier"
+	if inner == nil {
+		return false
+	}
+	switch inner.Kind() {
+	case "field_identifier", "qualified_identifier":
+		return true
+	default:
+		return false
+	}
+}
+
+func cppQualifiedParts(n *ts.Node, src []byte) (name, receiver string) {
+	parts := cppQualifiedComponents(n, src)
+	if len(parts) == 0 {
+		return "", ""
+	}
+	if len(parts) == 1 {
+		return parts[0], ""
+	}
+	return parts[len(parts)-1], strings.Join(parts[:len(parts)-1], "::")
+}
+
+func cppQualifiedComponents(n *ts.Node, src []byte) []string {
+	if n == nil {
+		return nil
+	}
+	switch n.Kind() {
+	case "qualified_identifier":
+		var parts []string
+		if scope := n.ChildByFieldName("scope"); scope != nil {
+			parts = append(parts, cppQualifiedComponents(scope, src)...)
+		}
+		if name := n.ChildByFieldName("name"); name != nil {
+			parts = append(parts, cppQualifiedComponents(name, src)...)
+		}
+		return parts
+	case "namespace_identifier", "identifier", "type_identifier", "field_identifier":
+		text := n.Utf8Text(src)
+		if text == "" {
+			return nil
+		}
+		return []string{text}
+	default:
+		text := n.Utf8Text(src)
+		if text == "" {
+			return nil
+		}
+		return []string{text}
+	}
 }
 
 func rustImplReceiver(def *ts.Node, src []byte) string {
