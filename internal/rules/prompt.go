@@ -256,3 +256,162 @@ func (r *Registry) RenderTriage(in TriageInput) (Prompt, error) {
 		Schema: llm.Schema{Name: "triage_classes", JSON: r.triageSchema},
 	}, nil
 }
+
+// CriticInput is one finding plus the same bounded hunk/context the reviewer saw.
+type CriticInput struct {
+	Finding      model.Finding
+	Language     model.Language
+	Path         string
+	Hunk         string
+	Enclosing    string
+	Context      revctx.Pack
+	BudgetTokens int
+}
+
+type criticView struct {
+	Title              string
+	Description        string
+	Severity           string
+	Confidence         float64
+	FindingPath        string
+	StartLine          int
+	EndLine            int
+	RuleID             string
+	Suggestion         string
+	Evidence           []itemView
+	Path               string
+	Language           string
+	Hunk               string
+	Enclosing          string
+	EnclosingTruncated bool
+	ContextFreshness   string
+	ContextItems       []itemView
+	ContextDropped     int
+}
+
+// RenderCritic asks the model to refute one finding on the provided text.
+func (r *Registry) RenderCritic(in CriticInput) (Prompt, error) {
+	if r == nil {
+		return Prompt{}, fmt.Errorf("rules: nil registry")
+	}
+	packed := Input{
+		Language:     in.Language,
+		Path:         in.Path,
+		Hunk:         in.Hunk,
+		Enclosing:    in.Enclosing,
+		Context:      in.Context,
+		BudgetTokens: in.BudgetTokens,
+	}
+	enclosing, truncated, items, dropped := packContext(packed)
+	ev := make([]itemView, 0, len(in.Finding.Evidence))
+	for _, sp := range in.Finding.Evidence {
+		ev = append(ev, itemView{
+			Path:      sp.Path,
+			StartLine: sp.StartLine,
+			EndLine:   sp.EndLine,
+			Content:   sp.Snippet,
+		})
+	}
+	ctxItems := make([]itemView, 0, len(items))
+	for _, it := range items {
+		ctxItems = append(ctxItems, itemView{
+			Kind:      string(it.Kind),
+			Path:      it.Path,
+			StartLine: it.StartLine,
+			EndLine:   it.EndLine,
+			Symbol:    it.Symbol,
+			Content:   it.Content,
+		})
+	}
+	fresh := string(in.Context.Freshness)
+	if fresh == "" {
+		fresh = string(revctx.FreshnessUnknown)
+	}
+	view := criticView{
+		Title:              in.Finding.Title,
+		Description:        in.Finding.Description,
+		Severity:           in.Finding.Severity.String(),
+		Confidence:         in.Finding.Confidence,
+		FindingPath:        in.Finding.Path,
+		StartLine:          in.Finding.Line,
+		EndLine:            in.Finding.EndLine,
+		RuleID:             in.Finding.RuleID,
+		Suggestion:         in.Finding.Suggestion,
+		Evidence:           ev,
+		Path:               in.Path,
+		Language:           string(in.Language),
+		Hunk:               in.Hunk,
+		Enclosing:          enclosing,
+		EnclosingTruncated: truncated,
+		ContextFreshness:   fresh,
+		ContextItems:       ctxItems,
+		ContextDropped:     dropped,
+	}
+	sys, err := execTemplate(r.criticSys, view)
+	if err != nil {
+		return Prompt{}, fmt.Errorf("render critic system: %w", err)
+	}
+	user, err := execTemplate(r.criticUser, view)
+	if err != nil {
+		return Prompt{}, fmt.Errorf("render critic user: %w", err)
+	}
+	return Prompt{
+		System: sys,
+		User:   user,
+		Role:   "critic",
+		Schema: llm.Schema{Name: "critic_verdict", JSON: r.criticSchema},
+	}, nil
+}
+
+// SummaryInput is the retained findings plus run statistics for the summary role.
+type SummaryInput struct {
+	Findings []model.Finding
+	Stats    string
+}
+
+type summaryView struct {
+	Findings []findingView
+	Stats    string
+}
+
+// RenderSummary asks the model to summarise provided findings only.
+func (r *Registry) RenderSummary(in SummaryInput) (Prompt, error) {
+	if r == nil {
+		return Prompt{}, fmt.Errorf("rules: nil registry")
+	}
+	known := append([]model.Finding(nil), in.Findings...)
+	sort.Slice(known, func(i, j int) bool {
+		if known[i].Path != known[j].Path {
+			return known[i].Path < known[j].Path
+		}
+		if known[i].Line != known[j].Line {
+			return known[i].Line < known[j].Line
+		}
+		return known[i].RuleID < known[j].RuleID
+	})
+	findings := make([]findingView, 0, len(known))
+	for _, f := range known {
+		findings = append(findings, findingView{
+			RuleID:   f.RuleID,
+			Path:     f.Path,
+			Line:     f.Line,
+			Severity: f.Severity.String(),
+			Title:    f.Title,
+		})
+	}
+	view := summaryView{Findings: findings, Stats: in.Stats}
+	sys, err := execTemplate(r.summarySys, view)
+	if err != nil {
+		return Prompt{}, fmt.Errorf("render summary system: %w", err)
+	}
+	user, err := execTemplate(r.summaryUser, view)
+	if err != nil {
+		return Prompt{}, fmt.Errorf("render summary user: %w", err)
+	}
+	return Prompt{
+		System: sys,
+		User:   user,
+		Role:   "summary",
+		Schema: llm.Schema{Name: "review_summary", JSON: r.summarySchema},
+	}, nil
+}

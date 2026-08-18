@@ -1,0 +1,9 @@
+Summarise only the findings below. If the list is empty, the summary must state that there are no findings. Do not invent items. Do not propose a patch. Do not echo secrets, tokens, or configuration values.
+
+Run statistics:
+{{if .Stats}}{{.Stats}}{{else}}(none){{end}}
+
+Findings:
+{{range .Findings}}- {{.Path}}:{{.Line}} [{{.Severity}}] {{.RuleID}} {{.Title}}
+{{end}}{{if not .Findings}}(none)
+{{end}}

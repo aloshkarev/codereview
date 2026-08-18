@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"gitlab.local/tools/codereview/internal/model"
 )
 
 var unsupportedSchemaKeywords = []string{
@@ -12,8 +14,8 @@ var unsupportedSchemaKeywords = []string{
 	"oneOf", "anyOf", "allOf", "not",
 	"if", "then", "else",
 	"pattern", "format", "const",
-	"minLength", "maxLength", "minimum", "maximum",
-	"minItems", "maxItems", "uniqueItems",
+	"minLength", "maxLength",
+	"minItems", "uniqueItems",
 	"prefixItems", "dependentRequired",
 }
 
@@ -71,4 +73,42 @@ func schemaKeywordError(raw json.RawMessage) error {
 		return nil
 	}
 	return fmt.Errorf("schema uses unsupported keywords %s", strings.Join(ks, ", "))
+}
+
+func clipSeverityEnum(schema json.RawMessage, cap model.Severity) (json.RawMessage, error) {
+	var root map[string]any
+	if err := json.Unmarshal(schema, &root); err != nil {
+		return nil, fmt.Errorf("parse schema: %w", err)
+	}
+	props, _ := root["properties"].(map[string]any)
+	findings, _ := props["findings"].(map[string]any)
+	items, _ := findings["items"].(map[string]any)
+	itemProps, _ := items["properties"].(map[string]any)
+	sev, _ := itemProps["severity"].(map[string]any)
+	if sev == nil {
+		return schema, nil
+	}
+	sev["enum"] = severityEnumUpTo(cap)
+	out, err := json.Marshal(root)
+	if err != nil {
+		return nil, fmt.Errorf("marshal schema: %w", err)
+	}
+	return out, nil
+}
+
+func severityEnumUpTo(cap model.Severity) []any {
+	all := []model.Severity{
+		model.SeverityInfo,
+		model.SeverityMinor,
+		model.SeverityMajor,
+		model.SeverityCritical,
+		model.SeverityBlocker,
+	}
+	out := make([]any, 0, len(all))
+	for _, s := range all {
+		if s.Rank() <= cap.Rank() {
+			out = append(out, string(s))
+		}
+	}
+	return out
 }

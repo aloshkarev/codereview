@@ -11,7 +11,8 @@
     "span_must_match_file": true,
     "primary_on_changed_line": true,
     "min_confidence": 0.6,
-    "min_spans": 1,
-    "require_source_and_sink": true
+    "min_spans": 2,
+    "require_source_and_sink": true,
+    "allow_redacted_snippet": true
   }
 }

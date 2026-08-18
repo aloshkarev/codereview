@@ -3,6 +3,7 @@
   "properties": {
     "findings": {
       "type": "array",
+      "maxItems": 5,
       "items": {
         "type": "object",
         "properties": {
@@ -13,7 +14,7 @@
             "type": "string",
             "enum": ["info", "minor", "major", "critical", "blocker"]
           },
-          "confidence": { "type": "number" },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
           "path": { "type": "string" },
           "start_line": { "type": "integer" },
           "end_line": { "type": "integer" },

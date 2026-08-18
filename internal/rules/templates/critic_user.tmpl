@@ -1,0 +1,39 @@
+Refute this finding if the provided code does not support it. Use only the code below. Do not invent files, lines, or snippets. Do not echo secrets, tokens, or configuration values. Do not propose a patch.
+
+Finding:
+- title: {{.Title}}
+- description: {{.Description}}
+- severity: {{.Severity}}
+- confidence: {{printf "%.2f" .Confidence}}
+- path: {{.FindingPath}}
+- start_line: {{.StartLine}}
+- end_line: {{.EndLine}}
+{{if .RuleID}}- rule_id: {{.RuleID}}
+{{end}}{{if .Suggestion}}- suggestion: {{.Suggestion}}
+{{end}}
+Claimed evidence:
+{{range .Evidence}}- {{.Path}}:{{.StartLine}}-{{.EndLine}}
+{{.Content}}
+{{end}}{{if not .Evidence}}(none)
+{{end}}
+File: {{.Path}}
+Language: {{.Language}}
+
+## Hunk
+{{.Hunk}}
+
+## Enclosing definition
+{{if .Enclosing}}{{.Enclosing}}{{else}}(not provided){{end}}
+{{if .EnclosingTruncated}}
+NOTE: this definition was truncated to fit the token budget. Do not assume you have seen the whole function. Missing lines cannot support the finding.
+{{end}}
+
+## Repository context (freshness: {{.ContextFreshness}})
+{{range .ContextItems}}
+### {{.Kind}} {{.Path}}:{{.StartLine}}-{{.EndLine}} {{.Symbol}}
+{{.Content}}
+
+{{end}}
+{{if gt .ContextDropped 0}}
+NOTE: {{.ContextDropped}} context item(s) were omitted because of the token budget. Do not guess their contents. A finding that needs omitted context is refuted.
+{{end}}

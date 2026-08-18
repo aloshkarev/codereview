@@ -35,7 +35,7 @@ func Load() (*Registry, error) {
 }
 
 // LoadFrom reads packs from fsys. Layout: packs/<id>/pack.json, packs/<id>/system.tmpl,
-// schema/findings.json, templates/review_user.tmpl.
+// schema/{findings,triage,critic,summary}.json, templates/{review_user,triage_*,critic_*,summary_*}.tmpl.
 func LoadFrom(fsys fs.FS) (*Registry, error) {
 	if fsys == nil {
 		return nil, fmt.Errorf("rules: nil fs")
@@ -84,6 +84,13 @@ func LoadFrom(fsys fs.FS) (*Registry, error) {
 		return nil, fmt.Errorf("triage schema: %w", err)
 	}
 	reg.triageSchema = json.RawMessage(triageSchema)
+
+	if err := loadSharedPrompt(fsys, reg, "critic"); err != nil {
+		return nil, err
+	}
+	if err := loadSharedPrompt(fsys, reg, "summary"); err != nil {
+		return nil, err
+	}
 
 	err = fs.WalkDir(fsys, "packs", func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -181,6 +188,10 @@ func loadPack(fsys fs.FS, dir string, schema json.RawMessage, sharedUser *templa
 	if err != nil {
 		return nil, fmt.Errorf("prepare schema: %w", err)
 	}
+	clipped, err := clipSeverityEnum(prepared, cap)
+	if err != nil {
+		return nil, fmt.Errorf("clip severity enum: %w", err)
+	}
 
 	p := &Pack{
 		ID:          spec.ID,
@@ -192,8 +203,9 @@ func loadPack(fsys fs.FS, dir string, schema json.RawMessage, sharedUser *templa
 		Role:        spec.Role,
 		SeverityCap: cap,
 		Evidence:    spec.Evidence,
-		Schema:      prepared,
+		Schema:      clipped,
 		enabled:     true,
+		schemaBase:  prepared,
 		sysTmpl:     sysTmpl,
 		userTmpl:    userTmpl,
 	}
@@ -202,6 +214,45 @@ func loadPack(fsys fs.FS, dir string, schema json.RawMessage, sharedUser *templa
 
 func parseTemplate(name, src string) (*template.Template, error) {
 	return template.New(name).Option("missingkey=error").Parse(src)
+}
+
+func loadSharedPrompt(fsys fs.FS, reg *Registry, kind string) error {
+	sysSrc, err := fs.ReadFile(fsys, path.Join("templates", kind+"_system.tmpl"))
+	if err != nil {
+		return fmt.Errorf("read %s system template: %w", kind, err)
+	}
+	userSrc, err := fs.ReadFile(fsys, path.Join("templates", kind+"_user.tmpl"))
+	if err != nil {
+		return fmt.Errorf("read %s user template: %w", kind, err)
+	}
+	schemaRaw, err := fs.ReadFile(fsys, path.Join("schema", kind+".json"))
+	if err != nil {
+		return fmt.Errorf("read %s schema: %w", kind, err)
+	}
+	if err := schemaKeywordError(schemaRaw); err != nil {
+		return fmt.Errorf("%s schema: %w", kind, err)
+	}
+	sysTmpl, err := parseTemplate(kind+"_system", string(sysSrc))
+	if err != nil {
+		return fmt.Errorf("parse %s system template: %w", kind, err)
+	}
+	userTmpl, err := parseTemplate(kind+"_user", string(userSrc))
+	if err != nil {
+		return fmt.Errorf("parse %s user template: %w", kind, err)
+	}
+	switch kind {
+	case "critic":
+		reg.criticSys = sysTmpl
+		reg.criticUser = userTmpl
+		reg.criticSchema = json.RawMessage(schemaRaw)
+	case "summary":
+		reg.summarySys = sysTmpl
+		reg.summaryUser = userTmpl
+		reg.summarySchema = json.RawMessage(schemaRaw)
+	default:
+		return fmt.Errorf("unknown shared prompt %q", kind)
+	}
+	return nil
 }
 
 // ValidatePack checks identity, taxonomy, languages, schema subset, evidence,

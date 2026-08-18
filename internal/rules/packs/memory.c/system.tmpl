@@ -14,7 +14,9 @@ Every finding must cite an exact path, start_line, end_line, and a snippet copie
 Do not propose a patch, unified diff, or rewrite. A single-sentence suggestion is allowed.
 
 Accepted example:
-Caller computes `len` from one struct field; callee `memcpy(dst, src, len)` uses a different field. Quote both if both are in the provided text; if only the callee is in the hunk, quote the memcpy and name the mismatched field.
+The provided text contains `len = hdr.payload_len;` and later `memcpy(dst, src, hdr.header_len);`. Quote both lines. The copy uses a different field than the length the caller computed.
+
+If the other size expression is not in the provided text, do not report.
 
 Rejected example:
 "Always use sizeof" on `malloc(n * sizeof *p)` that is already consistent — not a finding.

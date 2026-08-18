@@ -12,11 +12,17 @@ import (
 
 // Registry is the set of embedded packs plus shared triage templates.
 type Registry struct {
-	packs        map[string]*Pack
-	order        []string
-	triageSys    *template.Template
-	triageUser   *template.Template
-	triageSchema json.RawMessage
+	packs         map[string]*Pack
+	order         []string
+	triageSys     *template.Template
+	triageUser    *template.Template
+	triageSchema  json.RawMessage
+	criticSys     *template.Template
+	criticUser    *template.Template
+	criticSchema  json.RawMessage
+	summarySys    *template.Template
+	summaryUser   *template.Template
+	summarySchema json.RawMessage
 }
 
 func newRegistry() *Registry {
@@ -109,6 +115,11 @@ func (r *Registry) Apply(cfg config.Review) error {
 				return fmt.Errorf("review.packs.%s.severity_cap: %w", id, err)
 			}
 			p.SeverityCap = sev
+			clipped, err := clipSeverityEnum(p.schemaBase, sev)
+			if err != nil {
+				return fmt.Errorf("review.packs.%s.schema: %w", id, err)
+			}
+			p.Schema = clipped
 		}
 		if ov.MinConfidence != nil {
 			p.Evidence.MinConfidence = *ov.MinConfidence

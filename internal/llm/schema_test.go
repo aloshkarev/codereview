@@ -116,6 +116,76 @@ func TestValidateTypeUnionNull(t *testing.T) {
 	}
 }
 
+func TestValidateMinimumMaximumAcceptAndReject(t *testing.T) {
+	schema := json.RawMessage(`{"type":"object","properties":{"confidence":{"type":"number","minimum":0,"maximum":1}},"required":["confidence"]}`)
+	for _, raw := range []string{
+		`{"confidence":0}`,
+		`{"confidence":0.8}`,
+		`{"confidence":1}`,
+		`{"confidence":0.0}`,
+		`{"confidence":1.0}`,
+	} {
+		if err := Validate(schema, json.RawMessage(raw)); err != nil {
+			t.Errorf("accept %s: %v", raw, err)
+		}
+	}
+	for _, raw := range []string{
+		`{"confidence":7}`,
+		`{"confidence":-1}`,
+		`{"confidence":1.5}`,
+		`{"confidence":-0.01}`,
+		`{"confidence":1.0001}`,
+	} {
+		if err := Validate(schema, json.RawMessage(raw)); err == nil {
+			t.Errorf("expected rejection of %s", raw)
+		}
+	}
+}
+
+func TestValidateMaxItemsAcceptAndReject(t *testing.T) {
+	schema := json.RawMessage(`{"type":"object","properties":{"findings":{"type":"array","maxItems":2,"items":{"type":"number"}}},"required":["findings"]}`)
+	if err := Validate(schema, json.RawMessage(`{"findings":[]}`)); err != nil {
+		t.Fatalf("empty array: %v", err)
+	}
+	if err := Validate(schema, json.RawMessage(`{"findings":[1]}`)); err != nil {
+		t.Fatalf("one item: %v", err)
+	}
+	if err := Validate(schema, json.RawMessage(`{"findings":[1,2]}`)); err != nil {
+		t.Fatalf("at cap: %v", err)
+	}
+	if err := Validate(schema, json.RawMessage(`{"findings":[1,2,3]}`)); err == nil {
+		t.Fatal("expected rejection of 3 items with maxItems 2")
+	}
+}
+
+func TestValidateIgnoresBoundsWhenKeywordsAbsent(t *testing.T) {
+	schema := json.RawMessage(`{"type":"object","properties":{"n":{"type":"number"},"xs":{"type":"array","items":{"type":"number"}}},"required":["n","xs"]}`)
+	if err := Validate(schema, json.RawMessage(`{"n":7,"xs":[1,2,3,4,5]}`)); err != nil {
+		t.Fatalf("unbounded schema should still accept 7 and a long array: %v", err)
+	}
+}
+
+func TestPrepareSchemaPreservesMinimumMaximumMaxItems(t *testing.T) {
+	in := json.RawMessage(`{"type":"object","properties":{"confidence":{"type":"number","minimum":0,"maximum":1},"findings":{"type":"array","maxItems":5,"items":{"type":"object","properties":{"a":{"type":"string"}}}}}}`)
+	out, err := PrepareSchema(in)
+	if err != nil {
+		t.Fatalf("PrepareSchema: %v", err)
+	}
+	var root map[string]any
+	if err := json.Unmarshal(out, &root); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	props := root["properties"].(map[string]any)
+	conf := props["confidence"].(map[string]any)
+	if conf["minimum"] != float64(0) || conf["maximum"] != float64(1) {
+		t.Errorf("confidence bounds = %#v %#v", conf["minimum"], conf["maximum"])
+	}
+	findings := props["findings"].(map[string]any)
+	if findings["maxItems"] != float64(5) {
+		t.Errorf("maxItems = %#v, want 5", findings["maxItems"])
+	}
+}
+
 func TestPrepareSchemaSetsAdditionalPropertiesFalse(t *testing.T) {
 	in := json.RawMessage(`{"type":"object","properties":{"inner":{"type":"object","properties":{"a":{"type":"string"}}}}}`)
 	out, err := PrepareSchema(in)

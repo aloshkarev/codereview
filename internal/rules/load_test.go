@@ -2,7 +2,6 @@ package rules
 
 import (
 	"encoding/json"
-	"io/fs"
 	"reflect"
 	"strings"
 	"testing"
@@ -140,14 +139,9 @@ func TestTriageSchemaEnumMatchesTaxonomy(t *testing.T) {
 }
 
 func TestLoadFromRejectsMalformedPack(t *testing.T) {
-	fsys := fstest.MapFS{
-		"schema/findings.json":         &fstest.MapFile{Data: []byte(`{"type":"object","properties":{"findings":{"type":"array"}},"required":["findings"]}`)},
-		"schema/triage.json":           &fstest.MapFile{Data: []byte(`{"type":"object","properties":{"classes":{"type":"array","items":{"type":"string"}}},"required":["classes"]}`)},
-		"templates/review_user.tmpl":   &fstest.MapFile{Data: []byte("{{.Path}}")},
-		"templates/triage_system.tmpl": &fstest.MapFile{Data: []byte("{{range .Classes}}{{.}} {{end}}")},
-		"templates/triage_user.tmpl":   &fstest.MapFile{Data: []byte("{{.Path}}")},
-		"packs/broken/pack.json":       &fstest.MapFile{Data: []byte(`{"id":""}`)},
-	}
+	fsys := overlayMapFS(fstest.MapFS{
+		"packs/broken/pack.json": &fstest.MapFile{Data: []byte(`{"id":""}`)},
+	})
 	_, err := LoadFrom(fsys)
 	if err == nil {
 		t.Fatal("expected error for malformed pack")
@@ -158,19 +152,14 @@ func TestLoadFromRejectsMalformedPack(t *testing.T) {
 }
 
 func TestLoadFromRejectsUnknownRiskClass(t *testing.T) {
-	fsys := fstest.MapFS{
+	fsys := overlayMapFS(fstest.MapFS{
 		"packs/x/pack.json": &fstest.MapFile{Data: []byte(`{
 			"id":"x","version":"1","risk_class":"not_a_class",
 			"title":"x","language_agnostic":true,"role":"review",
 			"severity_cap":"major","evidence":{"require_span":true,"span_must_match_file":true,"primary_on_changed_line":true,"min_confidence":0.5,"min_spans":1}
 		}`)},
-		"packs/x/system.tmpl":          &fstest.MapFile{Data: []byte("sys")},
-		"schema/findings.json":         &fstest.MapFile{Data: []byte(`{"type":"object","properties":{"findings":{"type":"array","items":{"type":"object"}}},"required":["findings"]}`)},
-		"templates/review_user.tmpl":   &fstest.MapFile{Data: []byte("user {{.Path}}")},
-		"templates/triage_system.tmpl": &fstest.MapFile{Data: []byte("{{range .Classes}}{{.}} {{end}}")},
-		"templates/triage_user.tmpl":   &fstest.MapFile{Data: []byte("{{.Path}}")},
-		"schema/triage.json":           &fstest.MapFile{Data: []byte(`{"type":"object","properties":{"classes":{"type":"array","items":{"type":"string"}}},"required":["classes"]}`)},
-	}
+		"packs/x/system.tmpl": &fstest.MapFile{Data: []byte("sys")},
+	})
 	_, err := LoadFrom(fsys)
 	if err == nil {
 		t.Fatal("expected unknown risk class error")
@@ -214,14 +203,22 @@ func TestEveryPackSchemaIsSupportedAndAcceptsEmptyFindings(t *testing.T) {
 
 func TestEveryPackHasEvidenceRequirements(t *testing.T) {
 	reg := mustLoad(t)
+	twoSite := map[string]struct{}{
+		"security": {}, "api_contract": {},
+		"concurrency": {}, "concurrency.go": {}, "concurrency.rust": {},
+	}
 	for _, id := range reg.IDs() {
 		p, _ := reg.Pack(id)
 		ev := p.Evidence
 		if !ev.RequireSpan || !ev.SpanMustMatchFile {
 			t.Errorf("pack %q evidence: span presence/match must be required", id)
 		}
-		if ev.MinSpans < 1 {
-			t.Errorf("pack %q MinSpans = %d, want >= 1", id, ev.MinSpans)
+		wantMin := 1
+		if _, ok := twoSite[id]; ok {
+			wantMin = 2
+		}
+		if ev.MinSpans < wantMin {
+			t.Errorf("pack %q MinSpans = %d, want >= %d", id, ev.MinSpans, wantMin)
 		}
 		if ev.MinConfidence < 0 || ev.MinConfidence > 1 {
 			t.Errorf("pack %q MinConfidence = %v", id, ev.MinConfidence)
@@ -230,6 +227,12 @@ func TestEveryPackHasEvidenceRequirements(t *testing.T) {
 	sec, ok := reg.Pack("security")
 	if !ok || !sec.Evidence.RequireSourceAndSink {
 		t.Error("security pack must require a named source and sink")
+	}
+	if !ok || !sec.Evidence.AllowRedactedSnippet {
+		t.Error("security pack must allow redacted snippets for the secret/TLS shape")
+	}
+	if !ok || sec.Evidence.MinSpans != 2 {
+		t.Error("security pack injection shape must require two spans")
 	}
 	api, ok := reg.Pack("api_contract")
 	if !ok || !api.Evidence.RequireCallerSite {
@@ -272,6 +275,10 @@ func TestApplyConfigDisableAndOverrides(t *testing.T) {
 	if sec.Evidence.MinConfidence != 0.9 {
 		t.Errorf("security min confidence = %v, want 0.9", sec.Evidence.MinConfidence)
 	}
+	over := findingPayload(t, "blocker", 0.8, 1)
+	if err := llm.Validate(sec.Schema, over); err == nil {
+		t.Fatal("security schema after cap overlay to major must reject blocker")
+	}
 }
 
 func TestApplyConfigRejectsUnknownPack(t *testing.T) {
@@ -290,7 +297,144 @@ func TestApplyConfigRejectsUnknownPack(t *testing.T) {
 }
 
 func TestLoadFromUsesFS(t *testing.T) {
-	fsys := fstest.MapFS{
+	fsys := overlayMapFS(fstest.MapFS{
+		"templates/review_user.tmpl": &fstest.MapFile{Data: []byte("FILE {{.Path}}")},
+		"packs/only/pack.json": &fstest.MapFile{Data: []byte(`{
+			"id":"correctness","version":"1","risk_class":"correctness","title":"t",
+			"language_agnostic":true,"role":"review","severity_cap":"major",
+			"evidence":{"require_span":true,"span_must_match_file":true,"primary_on_changed_line":true,"min_confidence":0.6,"min_spans":1}
+		}`)},
+		"packs/only/system.tmpl": &fstest.MapFile{Data: []byte("SYS {{.Language}}")},
+	})
+	reg, err := LoadFrom(fsys)
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if ids := reg.IDs(); !reflect.DeepEqual(ids, []string{"correctness"}) {
+		t.Fatalf("IDs = %v, want exactly [correctness] from the map FS", ids)
+	}
+	p, ok := reg.Pack("correctness")
+	if !ok {
+		t.Fatal("expected correctness pack")
+	}
+	got, err := p.Render(representativeInput(p))
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	if got.System != "SYS go" {
+		t.Errorf("System = %q, want map-FS text SYS go", got.System)
+	}
+	if got.User != "FILE pkg/f.go" {
+		t.Errorf("User = %q, want map-FS text FILE pkg/f.go", got.User)
+	}
+}
+
+func findingPayload(t *testing.T, severity string, confidence float64, n int) json.RawMessage {
+	t.Helper()
+	type ev struct {
+		Path      string `json:"path"`
+		StartLine int    `json:"start_line"`
+		EndLine   int    `json:"end_line"`
+		Snippet   string `json:"snippet"`
+	}
+	type finding struct {
+		Title       string  `json:"title"`
+		Description string  `json:"description"`
+		Severity    string  `json:"severity"`
+		Confidence  float64 `json:"confidence"`
+		Path        string  `json:"path"`
+		StartLine   int     `json:"start_line"`
+		EndLine     int     `json:"end_line"`
+		Evidence    []ev    `json:"evidence"`
+	}
+	items := make([]finding, n)
+	for i := range items {
+		items[i] = finding{
+			Title:       "t",
+			Description: "d",
+			Severity:    severity,
+			Confidence:  confidence,
+			Path:        "pkg/f.go",
+			StartLine:   12,
+			EndLine:     12,
+			Evidence:    []ev{{Path: "pkg/f.go", StartLine: 12, EndLine: 12, Snippet: "x"}},
+		}
+	}
+	raw, err := json.Marshal(map[string]any{"findings": items})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	return raw
+}
+
+func TestPackSchemaRejectsSeverityAboveCap(t *testing.T) {
+	reg := mustLoad(t)
+	order := []model.Severity{
+		model.SeverityInfo, model.SeverityMinor, model.SeverityMajor,
+		model.SeverityCritical, model.SeverityBlocker,
+	}
+	for _, id := range reg.IDs() {
+		p, _ := reg.Pack(id)
+		okPayload := findingPayload(t, string(p.SeverityCap), 0.8, 1)
+		if err := llm.Validate(p.Schema, okPayload); err != nil {
+			t.Errorf("pack %q must accept severity %s: %v", id, p.SeverityCap, err)
+		}
+		var above model.Severity
+		found := false
+		for i, s := range order {
+			if s == p.SeverityCap && i+1 < len(order) {
+				above = order[i+1]
+				found = true
+				break
+			}
+		}
+		if !found {
+			continue
+		}
+		bad := findingPayload(t, string(above), 0.8, 1)
+		if err := llm.Validate(p.Schema, bad); err == nil {
+			t.Errorf("pack %q (cap %s) accepted severity %s", id, p.SeverityCap, above)
+		}
+	}
+}
+
+func TestFindingsSchemaRejectsOutOfRangeConfidenceAndOverCap(t *testing.T) {
+	reg := mustLoad(t)
+	p, ok := reg.Pack("correctness")
+	if !ok {
+		t.Fatal("missing correctness")
+	}
+	if err := llm.Validate(p.Schema, findingPayload(t, "major", 0.8, 1)); err != nil {
+		t.Fatalf("valid 0.8: %v", err)
+	}
+	if err := llm.Validate(p.Schema, findingPayload(t, "major", 0, 1)); err != nil {
+		t.Fatalf("valid 0: %v", err)
+	}
+	if err := llm.Validate(p.Schema, findingPayload(t, "major", 1, 1)); err != nil {
+		t.Fatalf("valid 1: %v", err)
+	}
+	if err := llm.Validate(p.Schema, findingPayload(t, "major", 7, 1)); err == nil {
+		t.Fatal("confidence 7 must be rejected")
+	}
+	if err := llm.Validate(p.Schema, findingPayload(t, "major", -1, 1)); err == nil {
+		t.Fatal("confidence -1 must be rejected")
+	}
+	if err := llm.Validate(p.Schema, findingPayload(t, "major", 1.5, 1)); err == nil {
+		t.Fatal("confidence 1.5 must be rejected")
+	}
+	cfg := config.Default()
+	over := findingPayload(t, "major", 0.8, cfg.Review.MaxFindingsPerFile+1)
+	if err := llm.Validate(p.Schema, over); err == nil {
+		t.Fatalf("findings length %d must be rejected (max_findings_per_file=%d)", cfg.Review.MaxFindingsPerFile+1, cfg.Review.MaxFindingsPerFile)
+	}
+	atCap := findingPayload(t, "major", 0.8, cfg.Review.MaxFindingsPerFile)
+	if err := llm.Validate(p.Schema, atCap); err != nil {
+		t.Fatalf("findings length at cap: %v", err)
+	}
+}
+
+func overlayMapFS(extra fstest.MapFS) fstest.MapFS {
+	m := fstest.MapFS{
 		"schema/findings.json": &fstest.MapFile{Data: []byte(`{
 			"type":"object",
 			"properties":{"findings":{"type":"array","items":{"type":"object","properties":{
@@ -308,23 +452,19 @@ func TestLoadFromUsesFS(t *testing.T) {
 			},"required":["title","description","severity","confidence","path","start_line","end_line","evidence"]}}},
 			"required":["findings"]
 		}`)},
-		"templates/review_user.tmpl":   &fstest.MapFile{Data: []byte("FILE {{.Path}}")},
-		"templates/triage_system.tmpl": &fstest.MapFile{Data: []byte("{{range .Classes}}{{.}} {{end}}")},
-		"templates/triage_user.tmpl":   &fstest.MapFile{Data: []byte("{{.Path}}")},
-		"schema/triage.json":           &fstest.MapFile{Data: []byte(`{"type":"object","properties":{"classes":{"type":"array","items":{"type":"string"}}},"required":["classes"]}`)},
-		"packs/only/pack.json": &fstest.MapFile{Data: []byte(`{
-			"id":"correctness","version":"1","risk_class":"correctness","title":"t",
-			"language_agnostic":true,"role":"review","severity_cap":"major",
-			"evidence":{"require_span":true,"span_must_match_file":true,"primary_on_changed_line":true,"min_confidence":0.6,"min_spans":1}
-		}`)},
-		"packs/only/system.tmpl": &fstest.MapFile{Data: []byte("SYS {{.Language}}")},
+		"schema/triage.json":            &fstest.MapFile{Data: []byte(`{"type":"object","properties":{"classes":{"type":"array","items":{"type":"string"}}},"required":["classes"]}`)},
+		"schema/critic.json":            &fstest.MapFile{Data: []byte(`{"type":"object","properties":{"verdict":{"type":"string","enum":["upheld","refuted","uncertain"]},"reason":{"type":"string"}},"required":["verdict","reason"]}`)},
+		"schema/summary.json":           &fstest.MapFile{Data: []byte(`{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}`)},
+		"templates/review_user.tmpl":    &fstest.MapFile{Data: []byte("{{.Path}}")},
+		"templates/triage_system.tmpl":  &fstest.MapFile{Data: []byte("{{range .Classes}}{{.}} {{end}}")},
+		"templates/triage_user.tmpl":    &fstest.MapFile{Data: []byte("{{.Path}}")},
+		"templates/critic_system.tmpl":  &fstest.MapFile{Data: []byte("critic")},
+		"templates/critic_user.tmpl":    &fstest.MapFile{Data: []byte("{{.Title}}")},
+		"templates/summary_system.tmpl": &fstest.MapFile{Data: []byte("summary")},
+		"templates/summary_user.tmpl":   &fstest.MapFile{Data: []byte("{{.Stats}}")},
 	}
-	reg, err := LoadFrom(fsys)
-	if err != nil {
-		t.Fatalf("LoadFrom: %v", err)
+	for k, v := range extra {
+		m[k] = v
 	}
-	if _, ok := reg.Pack("correctness"); !ok {
-		t.Fatal("expected correctness pack")
-	}
-	var _ fs.FS = fsys
+	return m
 }

@@ -214,6 +214,12 @@ review:
   # typo cannot silently leave a pack running. Omitted entries stay enabled.
   # Pointer fields: omitted keeps the pack default; enabled: false and
   # min_confidence: 0 are explicit.
+  # Lookup prefers class.language when that pack exists and is enabled, else
+  # the agnostic class pack. Disabling concurrency.go does not skip Go
+  # concurrency review; the agnostic concurrency pack still runs. To turn
+  # off Go concurrency entirely, disable both:
+  #   concurrency.go: {enabled: false}
+  #   concurrency: {enabled: false}
   # packs:
   #   performance:
   #     enabled: false

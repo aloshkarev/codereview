@@ -57,6 +57,13 @@ type EvidenceReq struct {
 	RequireSourceAndSink bool    `json:"require_source_and_sink"`
 	RequireCallerSite    bool    `json:"require_caller_site"`
 	RequireHotPathReason bool    `json:"require_hot_path_reason"`
+	// AllowRedactedSnippet is the T15 contract for the security pack's
+	// secret/TLS shape: one evidence span whose snippet may replace the
+	// secret literal with "***". T15 must accept that redaction (match
+	// the left-hand side or the line after treating "***" as a stand-in).
+	// Injection findings still need MinSpans verbatim source and sink
+	// spans when RequireSourceAndSink is set.
+	AllowRedactedSnippet bool `json:"allow_redacted_snippet"`
 }
 
 // Pack is one embedded review pass: risk class, optional language, prompts,
@@ -73,9 +80,10 @@ type Pack struct {
 	Evidence    EvidenceReq
 	Schema      json.RawMessage
 
-	enabled  bool
-	sysTmpl  *template.Template
-	userTmpl *template.Template
+	enabled    bool
+	schemaBase json.RawMessage
+	sysTmpl    *template.Template
+	userTmpl   *template.Template
 }
 
 // AppliesTo reports whether the pack may run for lang.

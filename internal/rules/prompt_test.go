@@ -47,9 +47,9 @@ func TestRenderIsByteIdenticalAcrossRepeatsAndMapOrder(t *testing.T) {
 		t.Fatal("missing concurrency.go")
 	}
 	inA := sampleInput(model.LangGo)
-	inA.Extra = map[string]string{"zeta": "Z", "alpha": "A"}
+	inA.Extra = map[string]string{"zeta": "Z", "alpha": "A", "mu": "M"}
 	inB := sampleInput(model.LangGo)
-	inB.Extra = map[string]string{"alpha": "A", "zeta": "Z"}
+	inB.Extra = map[string]string{"mu": "M", "alpha": "A", "zeta": "Z"}
 
 	first, err := p.Render(inA)
 	if err != nil {
@@ -111,8 +111,11 @@ func TestRenderMarksBudgetTruncationAndDroppedItems(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Render: %v", err)
 	}
-	if !strings.Contains(got.User, "... truncated") && !strings.Contains(got.User, "omitted") && !strings.Contains(got.User, "dropped") {
-		t.Fatalf("budget-limited prompt does not mark truncation or dropped items:\n%s", got.User)
+	if !strings.Contains(got.User, "... truncated") {
+		t.Fatalf("budget-limited prompt missing truncation marker:\n%s", got.User)
+	}
+	if !strings.Contains(got.User, "omitted") {
+		t.Fatalf("budget-limited prompt missing omitted-context note:\n%s", got.User)
 	}
 	if strings.Contains(got.User, strings.Repeat("CCCC", 40)) {
 		t.Error("prompt still contains a context item that should have been dropped")
@@ -142,6 +145,108 @@ func TestRenderForbidsEmptyAnswerHedgingAndPatches(t *testing.T) {
 		if got.Role == "" {
 			t.Errorf("pack %q rendered empty role", id)
 		}
+	}
+}
+
+func TestMemoryPackDeclinesPython(t *testing.T) {
+	reg := mustLoad(t)
+	p, ok := reg.Lookup(ClassMemory, model.LangPython)
+	if !ok {
+		t.Fatal("Lookup(memory, python) must still return the agnostic pack")
+	}
+	if p.ID != "memory" {
+		t.Fatalf("Lookup(memory, python) = %q, want memory", p.ID)
+	}
+	in := sampleInput(model.LangPython)
+	got, err := p.Render(in)
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	sys := strings.ToLower(got.System)
+	jobEnd := strings.Index(sys, "if language is python")
+	if jobEnd < 0 {
+		t.Fatal("memory pack must decline python immediately after the job")
+	}
+	exclusions := strings.Index(sys, "do not report:")
+	if exclusions < 0 || jobEnd > exclusions {
+		t.Fatal("python decline must be the first rule after the job, before exclusions")
+	}
+	if !strings.Contains(sys[jobEnd:], "report nothing") {
+		t.Error("python decline must tell the model to report nothing")
+	}
+}
+
+func TestRenderCriticAndSummaryDiscipline(t *testing.T) {
+	reg := mustLoad(t)
+	critic, err := reg.RenderCritic(CriticInput{
+		Finding: model.Finding{
+			Title:       "off-by-one",
+			Description: "loop walks past the slice",
+			Severity:    model.SeverityMajor,
+			Confidence:  0.8,
+			Path:        "pkg/f.go",
+			Line:        12,
+			EndLine:     12,
+			Evidence: []model.EvidenceSpan{
+				{Path: "pkg/f.go", StartLine: 12, EndLine: 12, Snippet: "i <= len(xs)"},
+			},
+		},
+		Language:     model.LangGo,
+		Path:         "pkg/f.go",
+		Hunk:         "0012| for i := 0; i <= len(xs); i++ {\n",
+		Enclosing:    "func Wipe(xs []int) {}\n",
+		BudgetTokens: 2000,
+	})
+	if err != nil {
+		t.Fatalf("RenderCritic: %v", err)
+	}
+	if critic.Role != "critic" {
+		t.Errorf("critic role = %q", critic.Role)
+	}
+	cl := strings.ToLower(critic.System + " " + critic.User)
+	if !strings.Contains(cl, "refute") {
+		t.Error("critic prompt must ask to refute the finding")
+	}
+	if !strings.Contains(cl, "off-by-one") {
+		t.Error("critic prompt must include the finding title")
+	}
+	if strings.Contains(cl, "```diff") || strings.Contains(cl, "write a patch") {
+		t.Error("critic prompt asks for a patch")
+	}
+	if !strings.Contains(cl, "do not discover new findings") && !strings.Contains(cl, "do not add bugs") {
+		t.Error("critic prompt must forbid new findings")
+	}
+
+	empty, err := reg.RenderSummary(SummaryInput{Stats: "files=1"})
+	if err != nil {
+		t.Fatalf("RenderSummary empty: %v", err)
+	}
+	if empty.Role != "summary" {
+		t.Errorf("summary role = %q", empty.Role)
+	}
+	sl := strings.ToLower(empty.System + " " + empty.User)
+	if !strings.Contains(sl, "no findings") {
+		t.Error("summary prompt must permit an empty findings list")
+	}
+	if strings.Contains(sl, "```diff") || strings.Contains(sl, "write a patch") {
+		t.Error("summary prompt asks for a patch")
+	}
+
+	full, err := reg.RenderSummary(SummaryInput{
+		Stats: "files=1",
+		Findings: []model.Finding{
+			{RuleID: "z", Path: "b.go", Line: 2, Title: "second", Severity: model.SeverityMinor},
+			{RuleID: "a", Path: "a.go", Line: 1, Title: "first", Severity: model.SeverityMajor},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RenderSummary: %v", err)
+	}
+	if !strings.Contains(full.User, "a.go:1") || !strings.Contains(full.User, "b.go:2") {
+		t.Errorf("summary missing findings:\n%s", full.User)
+	}
+	if idxA, idxB := strings.Index(full.User, "a.go:1"), strings.Index(full.User, "b.go:2"); idxA < 0 || idxB < 0 || idxA > idxB {
+		t.Error("summary findings must be sorted by path")
 	}
 }
 

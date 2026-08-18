@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["upheld", "refuted", "uncertain"]
+    },
+    "reason": { "type": "string" }
+  },
+  "required": ["verdict", "reason"]
+}

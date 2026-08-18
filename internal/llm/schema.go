@@ -70,6 +70,9 @@ func validateValue(path string, schema, inst any) error {
 			return &SchemaError{Path: path, Detail: "value not in enum"}
 		}
 	}
+	if err := validateNumericBounds(path, sch, inst); err != nil {
+		return err
+	}
 	switch inst := inst.(type) {
 	case map[string]any:
 		return validateObject(path, sch, inst)
@@ -78,6 +81,26 @@ func validateValue(path string, schema, inst any) error {
 	default:
 		return nil
 	}
+}
+
+// minimum and maximum are inclusive, matching JSON Schema. The same
+// keywords are sent to vLLM and enforced after parse.
+func validateNumericBounds(path string, sch map[string]any, inst any) error {
+	n, ok := asFloat(inst)
+	if !ok {
+		return nil
+	}
+	if min, ok := asFloat(sch["minimum"]); ok {
+		if n < min {
+			return &SchemaError{Path: path, Detail: fmt.Sprintf("below minimum %v", min)}
+		}
+	}
+	if max, ok := asFloat(sch["maximum"]); ok {
+		if n > max {
+			return &SchemaError{Path: path, Detail: fmt.Sprintf("above maximum %v", max)}
+		}
+	}
+	return nil
 }
 
 func validateObject(path string, sch map[string]any, inst map[string]any) error {
@@ -113,6 +136,11 @@ func validateObject(path string, sch map[string]any, inst map[string]any) error 
 }
 
 func validateArray(path string, sch map[string]any, inst []any) error {
+	if maxItems, ok := schemaNonNegInt(sch["maxItems"]); ok {
+		if len(inst) > maxItems {
+			return &SchemaError{Path: path, Detail: fmt.Sprintf("array longer than maxItems %d", maxItems)}
+		}
+	}
 	items, ok := sch["items"]
 	if !ok {
 		return nil
@@ -123,6 +151,17 @@ func validateArray(path string, sch map[string]any, inst []any) error {
 		}
 	}
 	return nil
+}
+
+func schemaNonNegInt(v any) (int, bool) {
+	f, ok := asFloat(v)
+	if !ok {
+		return 0, false
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f != math.Trunc(f) || f > float64(math.MaxInt32) {
+		return 0, false
+	}
+	return int(f), true
 }
 
 func typeList(v any) ([]string, bool) {
