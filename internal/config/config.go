@@ -86,14 +86,18 @@ type Context struct {
 }
 
 type ContextProvider struct {
-	Type    string   `yaml:"type"`
-	Name    string   `yaml:"name"`
-	Command string   `yaml:"command"`
-	Args    []string `yaml:"args"`
-	WorkDir string   `yaml:"cwd"`
-	Tools   []string `yaml:"tools"`
-	Timeout Duration `yaml:"timeout"`
-	Enabled bool     `yaml:"enabled"`
+	Type           string            `yaml:"type"`
+	Name           string            `yaml:"name"`
+	Command        string            `yaml:"command"`
+	Args           []string          `yaml:"args"`
+	WorkDir        string            `yaml:"cwd"`
+	Env            map[string]string `yaml:"env"`
+	Tools          []string          `yaml:"tools"`
+	Timeout        Duration          `yaml:"timeout"`
+	StartupTimeout *Duration         `yaml:"startup_timeout"`
+	CallTimeout    *Duration         `yaml:"call_timeout"`
+	Mapping        map[string]string `yaml:"mapping"`
+	Enabled        bool              `yaml:"enabled"`
 }
 
 type Review struct {
@@ -249,6 +253,40 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("analyzers[%d].name: duplicate name %q (also analyzers[%d])", i, a.Name, prev)
 		}
 		seen[a.Name] = i
+	}
+	for i, p := range c.Context.Providers {
+		if err := validateContextProvider(i, p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateContextProvider(i int, p ContextProvider) error {
+	prefix := fmt.Sprintf("context.providers[%d]", i)
+	if p.Name == "" {
+		return fmt.Errorf("%s.name: must not be empty", prefix)
+	}
+	if p.Type == "mcp" && p.Command == "" {
+		return fmt.Errorf("%s.command: must not be empty", prefix)
+	}
+	if p.Timeout < 0 {
+		return fmt.Errorf("%s.timeout: must be positive", prefix)
+	}
+	if p.StartupTimeout != nil && *p.StartupTimeout <= 0 {
+		return fmt.Errorf("%s.startup_timeout: must be positive", prefix)
+	}
+	if p.CallTimeout != nil && *p.CallTimeout <= 0 {
+		return fmt.Errorf("%s.call_timeout: must be positive", prefix)
+	}
+	allowed := make(map[string]struct{}, len(p.Tools))
+	for _, t := range p.Tools {
+		allowed[t] = struct{}{}
+	}
+	for kind, tool := range p.Mapping {
+		if _, ok := allowed[tool]; !ok {
+			return fmt.Errorf("%s.mapping[%s]: tool %q is not on the allowlist", prefix, kind, tool)
+		}
 	}
 	return nil
 }

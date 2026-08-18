@@ -149,16 +149,32 @@ context:
       command: ""
       args: []
       cwd: ""
+      env: {}
       tools: []
       timeout: 30s
       enabled: true
+    # External MCP context is optional and untrusted about its own currency.
+    # enabled: false is the CI default: a missing server must not fail a review.
+    # tools is a deny-by-default allowlist; a mapping entry must name a tool on it.
+    # startup_timeout covers handshake; call_timeout covers each tool call.
+    # timeout is the fallback per-call budget when call_timeout is omitted.
+    # env values may carry tokens and are never written to notes or logs.
     - type: mcp
       name: codecortex
       command: cortex
       args: ["mcp", "start"]
       cwd: ""
+      env: {}
       tools: ["get_patch_context", "get_api_contract", "get_impact_graph", "get_test_context"]
       timeout: 60s
+      startup_timeout: 15s
+      call_timeout: 30s
+      mapping:
+        definitions: get_patch_context
+        callers: get_impact_graph
+        impact: get_impact_graph
+        tests: get_test_context
+        api_contract: get_api_contract
       enabled: false
 
 review:

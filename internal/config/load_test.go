@@ -507,3 +507,197 @@ func TestDefaultValidateRequiresOperatorFields(t *testing.T) {
 		t.Fatalf("Default() plus operator URLs should Validate: %v", err)
 	}
 }
+
+func TestValidateRejectsEmptyProviderName(t *testing.T) {
+	path := writeConfig(t, minimalYAML+`
+context:
+  providers:
+    - type: builtin
+      name: ""
+      enabled: true
+`)
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected validation error")
+	}
+	if !strings.Contains(err.Error(), "name") {
+		t.Errorf("error %q does not name the empty name field", err)
+	}
+}
+
+func TestValidateRejectsMCPProviderWithoutCommand(t *testing.T) {
+	path := writeConfig(t, minimalYAML+`
+context:
+  providers:
+    - type: mcp
+      name: codecortex
+      command: ""
+      enabled: false
+`)
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected validation error")
+	}
+	if !strings.Contains(err.Error(), "command") {
+		t.Errorf("error %q does not name command", err)
+	}
+}
+
+func TestValidateRejectsMappingToToolNotOnAllowlist(t *testing.T) {
+	path := writeConfig(t, minimalYAML+`
+context:
+  providers:
+    - type: mcp
+      name: codecortex
+      command: cortex
+      tools: ["get_patch_context"]
+      mapping:
+        definitions: get_patch_context
+        callers: find_all_usages
+`)
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected validation error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "find_all_usages") {
+		t.Errorf("error %q does not name the unallowlisted tool", err)
+	}
+	if !strings.Contains(msg, "callers") {
+		t.Errorf("error %q does not name the kind callers", err)
+	}
+}
+
+func TestValidateRejectsExplicitNonPositiveProviderTimeouts(t *testing.T) {
+	tests := []struct {
+		name    string
+		snippet string
+		want    string
+	}{
+		{
+			name:    "timeout negative",
+			snippet: "timeout: -1s",
+			want:    "timeout",
+		},
+		{
+			name:    "startup_timeout zero",
+			snippet: "startup_timeout: 0s",
+			want:    "startup_timeout",
+		},
+		{
+			name:    "call_timeout zero",
+			snippet: "call_timeout: 0s",
+			want:    "call_timeout",
+		},
+		{
+			name:    "startup_timeout negative",
+			snippet: "startup_timeout: -1s",
+			want:    "startup_timeout",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := writeConfig(t, minimalYAML+`
+context:
+  providers:
+    - type: mcp
+      name: codecortex
+      command: cortex
+      `+tt.snippet+`
+`)
+			_, err := Load(path)
+			if err == nil {
+				t.Fatal("expected validation error")
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error %q does not name %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadMCPProviderFields(t *testing.T) {
+	path := writeConfig(t, minimalYAML+`
+context:
+  providers:
+    - type: mcp
+      name: codecortex
+      command: cortex
+      args: ["mcp", "start"]
+      cwd: /tmp/repo
+      env:
+        CORTEX_TOKEN: secret-from-yaml
+      tools: ["get_patch_context", "get_api_contract"]
+      timeout: 60s
+      startup_timeout: 15s
+      call_timeout: 30s
+      mapping:
+        definitions: get_patch_context
+        api_contract: get_api_contract
+      enabled: false
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Context.Providers) != 1 {
+		t.Fatalf("providers = %d, want 1", len(cfg.Context.Providers))
+	}
+	p := cfg.Context.Providers[0]
+	if p.Type != "mcp" || p.Name != "codecortex" || p.Command != "cortex" {
+		t.Errorf("identity type=%q name=%q command=%q", p.Type, p.Name, p.Command)
+	}
+	if !reflect.DeepEqual(p.Args, []string{"mcp", "start"}) {
+		t.Errorf("args = %#v", p.Args)
+	}
+	if p.WorkDir != "/tmp/repo" {
+		t.Errorf("cwd = %q", p.WorkDir)
+	}
+	if p.Env["CORTEX_TOKEN"] != "secret-from-yaml" {
+		t.Errorf("env = %#v", p.Env)
+	}
+	if !reflect.DeepEqual(p.Tools, []string{"get_patch_context", "get_api_contract"}) {
+		t.Errorf("tools = %#v", p.Tools)
+	}
+	if time.Duration(p.Timeout) != 60*time.Second {
+		t.Errorf("timeout = %s", time.Duration(p.Timeout))
+	}
+	if p.StartupTimeout == nil || time.Duration(*p.StartupTimeout) != 15*time.Second {
+		t.Errorf("startup_timeout = %v", p.StartupTimeout)
+	}
+	if p.CallTimeout == nil || time.Duration(*p.CallTimeout) != 30*time.Second {
+		t.Errorf("call_timeout = %v", p.CallTimeout)
+	}
+	if p.Mapping["definitions"] != "get_patch_context" || p.Mapping["api_contract"] != "get_api_contract" {
+		t.Errorf("mapping = %#v", p.Mapping)
+	}
+	if p.Enabled {
+		t.Error("enabled = true, want false")
+	}
+}
+
+func TestLoadOmitsProviderTimeoutPointers(t *testing.T) {
+	path := writeConfig(t, minimalYAML+`
+context:
+  providers:
+    - type: mcp
+      name: codecortex
+      command: cortex
+      timeout: 45s
+      enabled: false
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	p := cfg.Context.Providers[0]
+	if p.StartupTimeout != nil {
+		t.Errorf("omitted startup_timeout = %v, want nil", *p.StartupTimeout)
+	}
+	if p.CallTimeout != nil {
+		t.Errorf("omitted call_timeout = %v, want nil", *p.CallTimeout)
+	}
+	if time.Duration(p.Timeout) != 45*time.Second {
+		t.Errorf("timeout = %s, want 45s", time.Duration(p.Timeout))
+	}
+}
