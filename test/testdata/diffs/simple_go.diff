@@ -1,0 +1,11 @@
+diff --git a/hello.go b/hello.go
+index 1111111..2222222 100644
+--- a/hello.go
++++ b/hello.go
+@@ -1,5 +1,5 @@
+ package hello
+ 
+ func Hello() string {
+-	return "hello"
++	return "hello, world"
+ }
