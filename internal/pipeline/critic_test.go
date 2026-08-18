@@ -86,8 +86,8 @@ func TestCriticUnavailableDegradesVisibly(t *testing.T) {
 	if st.VerifyRun == nil || !st.VerifyRun.Degraded {
 		t.Error("unavailable critic must set VerifyRun.Degraded")
 	}
-	if st.ReviewRun != nil && !st.ReviewRun.Degraded && (st.VerifyRun == nil || !st.VerifyRun.Degraded) {
-		t.Error("degradation must be visible on the run record")
+	if st.ReviewRun == nil || !st.ReviewRun.Degraded {
+		t.Error("unavailable critic must set ReviewRun.Degraded")
 	}
 	if !containsNoteFrag(st.LLM[0].VerifyNotes, "critic_unavailable") {
 		t.Errorf("VerifyNotes = %v, want critic_unavailable", st.LLM[0].VerifyNotes)
@@ -168,6 +168,73 @@ func TestKeepOnUnusableFalseDropsUnusable(t *testing.T) {
 	}
 	if !hasReason(rejectionReasons(st, f.RuleID), ReasonCriticUnusable) {
 		t.Errorf("rejections = %+v", st.VerifyRun)
+	}
+}
+
+func TestCriticEchoingRefutationWithoutCounterSpanKeepsFinding(t *testing.T) {
+	fake := fakeCritic(`{"verdict":"refuted","reason":"xs[i] = 0 is clearly not a bug, the loop is fine"}`)
+	f := wipeFinding("off-by-one", 5, wipeL5)
+	st := newVerifyState([]model.Finding{f}, nil)
+	if err := runVerify(t, VerifyOptions{Client: fake, Files: wipeFiles(), Review: testVerifyReview()}, st); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(st.LLM) != 1 {
+		t.Fatalf("echoing refute dropped the finding; survivors = %d", len(st.LLM))
+	}
+	if st.VerifyRun == nil || !st.VerifyRun.Degraded {
+		t.Error("unusable echoing refute must set VerifyRun.Degraded")
+	}
+	if !containsNoteFrag(st.LLM[0].VerifyNotes, "critic_unusable") {
+		t.Errorf("VerifyNotes = %v, want critic_unusable", st.LLM[0].VerifyNotes)
+	}
+}
+
+func TestCriticRefutedStoresCappedReason(t *testing.T) {
+	fake := fakeCritic(refutedBody())
+	f := wipeFinding("off-by-one", 5, wipeL5)
+	st := newVerifyState([]model.Finding{f}, nil)
+	if err := runVerify(t, VerifyOptions{Client: fake, Files: wipeFiles(), Review: testVerifyReview()}, st); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(st.LLM) != 0 {
+		t.Fatalf("survivors = %d, want 0", len(st.LLM))
+	}
+	var got string
+	for _, r := range st.VerifyRun.Rejections {
+		if hasReason(r.Reasons, ReasonCriticRefuted) {
+			got = r.CriticReason
+		}
+	}
+	if got == "" {
+		t.Fatal("critic_refuted stored no reason text")
+	}
+	if !strings.Contains(got, "i <= len(xs)") {
+		t.Errorf("stored reason %q missing counter-span", got)
+	}
+	if strings.Contains(got, "s3cret") {
+		t.Error("stored critic reason leaked a secret")
+	}
+}
+
+func TestCapCriticReasonScrubsSecret(t *testing.T) {
+	f := model.Finding{
+		Path: "auth.go",
+		Evidence: []model.EvidenceSpan{{
+			Path:      "auth.go",
+			StartLine: 3,
+			EndLine:   3,
+			Snippet:   `const token = "***"`,
+		}},
+	}
+	hunk := model.Hunk{Lines: []model.Line{
+		{Kind: model.LineAdded, NewLine: 3, Text: `const token = "s3cret-value"`},
+	}}
+	got := capCriticReason(`const token = "s3cret-value" is a placeholder not a live credential`, f, hunk)
+	if strings.Contains(got, "s3cret-value") || strings.Contains(got, "s3cret") {
+		t.Fatalf("stored reason leaked secret: %q", got)
+	}
+	if !strings.Contains(got, "***") && !strings.HasPrefix(got, "sha256:") {
+		t.Fatalf("stored reason was not redacted: %q", got)
 	}
 }
 

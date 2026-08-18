@@ -7,10 +7,21 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 
 	"gitlab.local/tools/codereview/internal/model"
 	"gitlab.local/tools/codereview/internal/rules"
 )
+
+// minSnippetRunes is the shortest quote that counts as grounding.
+// Below this, a character taken from the cited line would pass. Six
+// matches the critic's evidence-bearing floor so a keep cannot rest
+// on a shorter quote than a usable refute.
+const minSnippetRunes = 6
+
+// criticReasonRuneCap bounds stored critic text so a refute is
+// debuggable without dumping hunks or secrets.
+const criticReasonRuneCap = 80
 
 // Machine-readable rejection tokens. Operators grep these; do not reword.
 const (
@@ -158,21 +169,6 @@ func CheckGrounding(f model.Finding, files FileReader, cs *model.ChangeSet, req 
 		add(ReasonPathNotInChangeSet)
 	}
 
-	secret := isSecretShape(req, f)
-	effectiveMin := req.MinSpans
-	if req.RequireSpan && effectiveMin < 1 {
-		effectiveMin = 1
-	}
-	if secret {
-		effectiveMin = 1
-	}
-
-	if req.RequireSpan && len(f.Evidence) == 0 {
-		add(ReasonNoEvidence)
-	}
-	if len(f.Evidence) < effectiveMin {
-		add(ReasonTooFewSpans)
-	}
 	if req.RequireHotPathReason && strings.TrimSpace(f.Description) == "" {
 		add(ReasonMissingHotPathReason)
 	}
@@ -185,19 +181,13 @@ func CheckGrounding(f model.Finding, files FileReader, cs *model.ChangeSet, req 
 		add(ReasonOutOfDiff)
 	}
 
-	if req.RequireSourceAndSink && !secret && len(f.Evidence) >= 2 && sameSpan(f.Evidence[0], f.Evidence[1]) {
-		add(ReasonMissingSourceOrSink)
-	}
-	if req.RequireCallerSite && !secret && len(f.Evidence) >= 2 && sameSpan(f.Evidence[0], f.Evidence[1]) {
-		add(ReasonMissingCallerSite)
-	}
-
+	spanMatched := make([]bool, len(f.Evidence))
 	if files == nil {
 		add(ReasonPathNotFound)
 		return GroundingResult{Reasons: dropKeepNotes(reasons)}
 	}
 
-	for _, sp := range f.Evidence {
+	for i, sp := range f.Evidence {
 		if err := rejectEscapingPath(sp.Path); err != nil {
 			add(ReasonPathEscapesRoot)
 			continue
@@ -221,21 +211,49 @@ func CheckGrounding(f model.Finding, files FileReader, cs *model.ChangeSet, req 
 			continue
 		}
 		cited := strings.Join(lines[sp.StartLine-1:sp.EndLine], "\n")
-		if req.SpanMustMatchFile && !spanMatches(sp.Snippet, cited, secret || (req.AllowRedactedSnippet && strings.Contains(sp.Snippet, "***"))) {
+		matched := spanMatches(sp.Snippet, cited, req.AllowRedactedSnippet)
+		if req.SpanMustMatchFile && !matched {
 			add(ReasonSpanMismatch)
+			continue
 		}
+		spanMatched[i] = matched
 	}
 
-	keepNotes := map[string]bool{ReasonOutOfDiff: true}
+	// Shape B is a single span that actually matches the cited line
+	// (verbatim or with "***" standing in for a non-empty secret). The
+	// marker is not the discriminator: a wildcard-only snippet does not
+	// match, and a TLS flag without stars does.
+	shapeB := req.AllowRedactedSnippet && len(f.Evidence) == 1 && spanMatched[0]
+	effectiveMin := req.MinSpans
+	if req.RequireSpan && effectiveMin < 1 {
+		effectiveMin = 1
+	}
+	if shapeB {
+		effectiveMin = 1
+	}
+
+	if req.RequireSpan && len(f.Evidence) == 0 {
+		add(ReasonNoEvidence)
+	}
+	if len(f.Evidence) < effectiveMin {
+		add(ReasonTooFewSpans)
+	}
+	if req.RequireSourceAndSink && !shapeB && len(f.Evidence) >= 2 && sameSpan(f.Evidence[0], f.Evidence[1]) {
+		add(ReasonMissingSourceOrSink)
+	}
+	if req.RequireCallerSite && !shapeB && len(f.Evidence) >= 2 && sameSpan(f.Evidence[0], f.Evidence[1]) {
+		add(ReasonMissingCallerSite)
+	}
+
 	fatal := make([]string, 0, len(reasons))
 	for _, r := range reasons {
-		if keepNotes[r] {
+		if r == ReasonOutOfDiff {
 			continue
 		}
 		fatal = append(fatal, r)
 	}
 	if len(fatal) > 0 {
-		return GroundingResult{Grounded: false, Reasons: reasons}
+		return GroundingResult{Grounded: false, Reasons: fatal}
 	}
 	return GroundingResult{Grounded: true, Reasons: reasons}
 }
@@ -252,13 +270,6 @@ func dropKeepNotes(reasons []string) []string {
 		return reasons
 	}
 	return out
-}
-
-func isSecretShape(req rules.EvidenceReq, f model.Finding) bool {
-	if !req.AllowRedactedSnippet || len(f.Evidence) != 1 {
-		return false
-	}
-	return strings.Contains(f.Evidence[0].Snippet, "***")
 }
 
 func isAddedLine(fc *model.FileChange, line int) bool {
@@ -287,19 +298,19 @@ func splitFileLines(body []byte) []string {
 }
 
 func spanMatches(snippet, cited string, allowRedacted bool) bool {
-	sn := stripNumberedPrefixes(snippet)
-	ci := stripNumberedPrefixes(cited)
+	sn := prepareSnippet(snippet)
+	ci := prepareSnippet(cited)
 	snN := model.NormalizeCode(sn)
 	ciN := model.NormalizeCode(ci)
-	if snN == "" {
+	if utf8.RuneCountInString(snN) < minSnippetRunes {
 		return false
 	}
-	if strings.Contains(ciN, snN) {
+	if tokenBoundedContains(ciN, snN) {
 		return true
 	}
 	snC := compactCode(snN)
 	ciC := compactCode(ciN)
-	if snC != "" && strings.Contains(ciC, snC) {
+	if utf8.RuneCountInString(snC) >= minSnippetRunes && tokenBoundedContains(ciC, snC) {
 		return true
 	}
 	if allowRedacted && strings.Contains(snN, "***") {
@@ -308,12 +319,115 @@ func spanMatches(snippet, cited string, allowRedacted bool) bool {
 	return false
 }
 
+// prepareSnippet strips model-echo artefacts: numbered hunk prefixes,
+// a single leading unified-diff marker, typographic quotes, and a
+// trailing semicolon outside strings. It does not delete file comments.
+func prepareSnippet(s string) string {
+	s = stripNumberedPrefixes(s)
+	s = stripDiffMarkers(s)
+	s = stripSmartQuotes(s)
+	s = stripTrailingSemicolons(s)
+	return s
+}
+
 func stripNumberedPrefixes(s string) string {
 	parts := strings.Split(s, "\n")
 	for i, line := range parts {
 		parts[i] = stripNumberedPrefix(line)
 	}
 	return strings.Join(parts, "\n")
+}
+
+func stripDiffMarkers(s string) string {
+	parts := strings.Split(s, "\n")
+	for i, line := range parts {
+		if line == "" {
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(line)
+		if r != '+' && r != '-' {
+			continue
+		}
+		rest := line[size:]
+		if strings.HasPrefix(rest, " ") {
+			rest = rest[1:]
+		}
+		parts[i] = rest
+	}
+	return strings.Join(parts, "\n")
+}
+
+func stripSmartQuotes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch r {
+		case '\u201c', '\u201d', '\u2018', '\u2019':
+			// Models wrap code in typographic quotes; those marks are
+			// not part of the cited line. Deleting them (rather than
+			// mapping to ASCII) is what lets xs[i] = “0” match xs[i] = 0.
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func stripTrailingSemicolons(s string) string {
+	parts := strings.Split(s, "\n")
+	for i, line := range parts {
+		parts[i] = stripTrailingSemicolonOutsideStrings(line)
+	}
+	return strings.Join(parts, "\n")
+}
+
+func stripTrailingSemicolonOutsideStrings(line string) string {
+	if line == "" {
+		return line
+	}
+	cut := -1
+	inDouble, inSingle := false, false
+	escape := false
+	for i := 0; i < len(line); {
+		r, size := utf8.DecodeRuneInString(line[i:])
+		if inDouble || inSingle {
+			if escape {
+				escape = false
+				i += size
+				continue
+			}
+			if r == '\\' {
+				escape = true
+				i += size
+				continue
+			}
+			if inDouble && r == '"' {
+				inDouble = false
+			} else if inSingle && r == '\'' {
+				inSingle = false
+			}
+			i += size
+			continue
+		}
+		switch r {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case ';':
+			cut = i
+		default:
+			if !unicode.IsSpace(r) {
+				cut = -1
+			}
+		}
+		i += size
+	}
+	if cut < 0 || inDouble || inSingle {
+		return line
+	}
+	return line[:cut] + line[cut+1:]
 }
 
 func stripNumberedPrefix(line string) string {
@@ -371,18 +485,106 @@ func compactCode(s string) string {
 
 func matchRedacted(snippet, cited string) bool {
 	parts := strings.Split(snippet, "***")
-	rest := cited
+	if len(parts) < 2 {
+		return false
+	}
+	nonEmpty := 0
 	for _, p := range parts {
+		if p != "" {
+			nonEmpty++
+		}
+	}
+	if nonEmpty == 0 {
+		return false
+	}
+	rest := cited
+	for i, p := range parts {
 		if p == "" {
+			if i == len(parts)-1 {
+				return rest != ""
+			}
 			continue
 		}
-		i := strings.Index(rest, p)
+		idx := strings.Index(rest, p)
+		if idx < 0 {
+			return false
+		}
+		if i > 0 && idx == 0 {
+			return false
+		}
+		rest = rest[idx+len(p):]
+	}
+	return true
+}
+
+func redactedGaps(snippet, cited string) []string {
+	parts := strings.Split(snippet, "***")
+	if len(parts) < 2 {
+		return nil
+	}
+	var gaps []string
+	rest := cited
+	for i, p := range parts {
+		if p == "" {
+			if i == len(parts)-1 && rest != "" {
+				gaps = append(gaps, rest)
+			}
+			continue
+		}
+		idx := strings.Index(rest, p)
+		if idx < 0 {
+			return nil
+		}
+		if i > 0 && idx > 0 {
+			gaps = append(gaps, rest[:idx])
+		}
+		rest = rest[idx+len(p):]
+	}
+	return gaps
+}
+
+func tokenBoundedContains(haystack, needle string) bool {
+	if needle == "" {
+		return false
+	}
+	start := 0
+	for start <= len(haystack) {
+		i := strings.Index(haystack[start:], needle)
 		if i < 0 {
 			return false
 		}
-		rest = rest[i+len(p):]
+		i += start
+		if tokenBoundaryAt(haystack, i, i+len(needle)) {
+			return true
+		}
+		start = i + 1
+	}
+	return false
+}
+
+func tokenBoundaryAt(s string, start, end int) bool {
+	if start < 0 || end > len(s) || start > end {
+		return false
+	}
+	if start > 0 {
+		left, _ := utf8.DecodeLastRuneInString(s[:start])
+		first, _ := utf8.DecodeRuneInString(s[start:])
+		if isIdentRune(left) && isIdentRune(first) {
+			return false
+		}
+	}
+	if end < len(s) {
+		last, _ := utf8.DecodeLastRuneInString(s[:end])
+		right, _ := utf8.DecodeRuneInString(s[end:])
+		if isIdentRune(last) && isIdentRune(right) {
+			return false
+		}
 	}
 	return true
+}
+
+func isIdentRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
 }
 
 func hasReason(reasons []string, want string) bool {

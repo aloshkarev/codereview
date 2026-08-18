@@ -210,30 +210,34 @@ func TestVerifyOutputDeterministicUnderReorderedCriticCompletion(t *testing.T) {
 }
 
 func TestHallucinationQuotingRealLineIsStoppedByClaimChecks(t *testing.T) {
-	// A determined hallucination: quote a line that exists, claim SQL injection.
-	// Grounding cannot stop a quote of real code. Shape A (injection) requires
-	// two spans; one real line is not enough.
+	// A determined hallucination: quote a line that exists, claim SQL
+	// injection, and launder MinSpans via "***". Grounding must stop
+	// the wildcard; a one-span verbatim quote is shape B and is the
+	// critic's residual (see TestHallucinationCorrectnessQuoteNeedsCritic).
 	fake := fakeCritic(upheldBody())
-	f := wipeFinding("sql-injection", 5, wipeL5)
-	f.Category = "security"
-	f.RuleID = "crev.security.sql-injection"
-	f.CWE = "CWE-89"
-	st := newVerifyState([]model.Finding{f}, nil)
-	st.ReviewRun.Records[0].Pass.Class = rules.ClassSecurity
-	st.ReviewRun.Records[0].Pass.PackID = "security"
-	st.Plan.Hunks[0].Passes[0].Class = rules.ClassSecurity
-	st.Plan.Hunks[0].Passes[0].PackID = "security"
-	if err := runVerify(t, VerifyOptions{Client: fake, Files: wipeFiles(), Review: testVerifyReview()}, st); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if len(st.LLM) != 0 {
-		t.Fatalf("security injection hallucination with one real span survived")
-	}
-	if !hasReason(rejectionReasons(st, f.RuleID), ReasonTooFewSpans) {
-		t.Errorf("reasons = %v, want too_few_spans (grounding shape A)", rejectionReasons(st, f.RuleID))
-	}
-	if len(fake.Requests) != 0 {
-		t.Errorf("critic was called for an ungrounded hallucination")
+	for _, snip := range []string{"***", "db.Query(q)***"} {
+		f := wipeFinding("sql-injection", 5, snip)
+		f.Category = "security"
+		f.RuleID = "crev.security.sql-injection"
+		f.CWE = "CWE-89"
+		st := newVerifyState([]model.Finding{f}, nil)
+		st.ReviewRun.Records[0].Pass.Class = rules.ClassSecurity
+		st.ReviewRun.Records[0].Pass.PackID = "security"
+		st.Plan.Hunks[0].Passes[0].Class = rules.ClassSecurity
+		st.Plan.Hunks[0].Passes[0].PackID = "security"
+		if err := runVerify(t, VerifyOptions{Client: fake, Files: wipeFiles(), Review: testVerifyReview()}, st); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if len(st.LLM) != 0 {
+			t.Fatalf("security wildcard %q survived", snip)
+		}
+		if !hasReason(rejectionReasons(st, f.RuleID), ReasonSpanMismatch) &&
+			!hasReason(rejectionReasons(st, f.RuleID), ReasonTooFewSpans) {
+			t.Errorf("snippet %q reasons = %v", snip, rejectionReasons(st, f.RuleID))
+		}
+		if len(fake.Requests) != 0 {
+			t.Errorf("critic was called for wildcard %q", snip)
+		}
 	}
 }
 
@@ -289,6 +293,87 @@ func TestCalibrateSeverityDoesNotRaiseWhenNotFresh(t *testing.T) {
 	got := CalibrateSeverity(f, pack, true, false, false)
 	if got != model.SeverityMinor {
 		t.Errorf("non-fresh raised severity to %s", got)
+	}
+}
+
+func TestCalibrateSeverityDoesNotRaiseWhenUnconstrained(t *testing.T) {
+	f := wipeFinding("off-by-one", 5, wipeL5)
+	f.Severity = model.SeverityMinor
+	pack := rules.Pack{SeverityCap: model.SeverityMajor, Evidence: correctnessReq()}
+	got := CalibrateSeverity(f, pack, true, true, true)
+	if got != model.SeverityMinor {
+		t.Errorf("unconstrained raised severity to %s", got)
+	}
+}
+
+func TestVerifySecurityTLSOffShapeSurvives(t *testing.T) {
+	src := "package p\n\nfunc cfg() *tls.Config {\n\treturn &tls.Config{InsecureSkipVerify: true}\n}\n"
+	files := memFiles{"tls.go": src}
+	cs := &model.ChangeSet{Files: []model.FileChange{{
+		NewPath:  "tls.go",
+		OldPath:  "tls.go",
+		Language: model.LangGo,
+		Hunks: []model.Hunk{{
+			NewStart: 4,
+			NewCount: 1,
+			Lines: []model.Line{
+				{Kind: model.LineAdded, NewLine: 4, Text: "\treturn &tls.Config{InsecureSkipVerify: true}"},
+			},
+		}},
+	}}}
+	f := model.Finding{
+		RuleID:           "crev.security.tls-off",
+		Category:         "security",
+		Title:            "TLS verification disabled",
+		Description:      "InsecureSkipVerify is true",
+		Path:             "tls.go",
+		Line:             4,
+		EndLine:          4,
+		Confidence:       0.9,
+		Severity:         model.SeverityMajor,
+		Origin:           model.OriginLLM,
+		ContextFreshness: string(revctx.FreshnessFresh),
+		Evidence: []model.EvidenceSpan{{
+			Path: "tls.go", StartLine: 4, EndLine: 4, Snippet: "InsecureSkipVerify: true",
+		}},
+		Fingerprint: model.ComputeFingerprint("crev.security.tls-off", "tls.go", "InsecureSkipVerify: true"),
+	}
+	st := newVerifyState([]model.Finding{f}, nil)
+	st.Change = cs
+	st.ReviewRun.Records[0].Pass.Ref.Path = "tls.go"
+	st.ReviewRun.Records[0].Pass.Class = rules.ClassSecurity
+	st.ReviewRun.Records[0].Pass.PackID = "security"
+	st.Plan.Hunks[0].Ref.Path = "tls.go"
+	st.Plan.Hunks[0].Passes[0].Ref.Path = "tls.go"
+	st.Plan.Hunks[0].Passes[0].Class = rules.ClassSecurity
+	st.Plan.Hunks[0].Passes[0].PackID = "security"
+	fake := fakeCritic(upheldBody())
+	if err := runVerify(t, VerifyOptions{Client: fake, Files: files, Review: testVerifyReview()}, st); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(st.LLM) != 1 {
+		t.Fatalf("TLS-off did not survive; survivors=%d rejections=%+v", len(st.LLM), st.VerifyRun)
+	}
+	if len(fake.Requests) != 1 {
+		t.Errorf("critic calls = %d, want 1 (finding must be grounded first)", len(fake.Requests))
+	}
+}
+
+func TestShortestSurvivingHallucination(t *testing.T) {
+	// After the floor and token-boundary, the shortest plausible
+	// hallucination that still grounds is a real 6-rune quote of an
+	// added line under a MinSpans=1 pack, with the critic upholding.
+	fake := fakeCritic(upheldBody())
+	f := wipeFinding("off-by-one", 5, "xs[i]=")
+	st := newVerifyState([]model.Finding{f}, nil)
+	if err := runVerify(t, VerifyOptions{Client: fake, Files: wipeFiles(), Review: testVerifyReview()}, st); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !spanMatches("xs[i]=", wipeL5, false) {
+		t.Fatal("probe snippet xs[i]= (6 compact runes) must still match the added line")
+	}
+	if len(st.LLM) != 1 {
+		t.Fatalf("shortest grounded hallucination did not survive; survivors=%d reasons=%v", len(st.LLM), rejectionReasons(st, f.RuleID))
 	}
 }
 

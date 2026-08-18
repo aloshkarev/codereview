@@ -74,6 +74,9 @@ type Rejection struct {
 	Finding model.Finding `json:"finding"`
 	Stage   string        `json:"stage"`
 	Reasons []string      `json:"reasons"`
+	// CriticReason is a capped, secret-scrubbed excerpt of a usable
+	// refute so critic_refuted is debuggable. Empty on other tokens.
+	CriticReason string `json:"critic_reason,omitempty"`
 }
 
 // VerifyRun is the T15 record: every rejection, critic degradation, and

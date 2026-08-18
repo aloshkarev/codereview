@@ -24,27 +24,117 @@ func TestDedupDropsLLMIdenticalToAnalyzerFingerprint(t *testing.T) {
 }
 
 func TestDedupKeepsLLMNearAnalyzerWhenItAddsInformation(t *testing.T) {
-	llmF := wipeFinding("sql-injection", 5, wipeL5)
-	llmF.Category = "security"
-	llmF.CWE = "CWE-89"
-	llmF.Evidence = []model.EvidenceSpan{
-		{Path: wipeFile, StartLine: 4, EndLine: 4, Snippet: wipeL4},
-		{Path: wipeFile, StartLine: 5, EndLine: 5, Snippet: wipeL5},
-	}
-	an := model.Finding{
-		Origin:      model.OriginAnalyzer,
-		Tool:        "staticcheck",
-		Category:    "analyzer",
-		RuleID:      "SA4006",
-		Path:        wipeFile,
-		Line:        5,
-		Title:       "this value of xs is never used",
-		Fingerprint: "other",
-	}
-	kept, _ := DedupAgainstAnalyzers([]model.Finding{llmF}, []model.Finding{an}, 2)
-	if len(kept) != 1 {
-		t.Fatalf("kept = %d, want 1 (LLM adds CWE + two spans)", len(kept))
-	}
+	t.Run("cwe-only similar titles drop", func(t *testing.T) {
+		llmF := wipeFinding("unused-write", 5, wipeL5)
+		llmF.Title = "this value of xs is never used"
+		llmF.CWE = "CWE-89"
+		an := model.Finding{
+			Origin:      model.OriginAnalyzer,
+			Tool:        "cppcheck",
+			Category:    "analyzer",
+			RuleID:      "unreadVariable",
+			Path:        wipeFile,
+			Line:        5,
+			Title:       "this value of xs is never used",
+			CWE:         "CWE-1",
+			Fingerprint: "other",
+		}
+		kept, _ := DedupAgainstAnalyzers([]model.Finding{llmF}, []model.Finding{an}, 2)
+		if len(kept) != 0 {
+			t.Fatalf("kept = %d, want 0 (CWE sticker on the same title)", len(kept))
+		}
+	})
+	t.Run("cwe-only different titles keep", func(t *testing.T) {
+		llmF := wipeFinding("sql-injection", 5, wipeL5)
+		llmF.Title = "sql injection from form value"
+		llmF.CWE = "CWE-89"
+		an := model.Finding{
+			Origin:      model.OriginAnalyzer,
+			Tool:        "cppcheck",
+			Category:    "analyzer",
+			RuleID:      "unreadVariable",
+			Path:        wipeFile,
+			Line:        5,
+			Title:       "this value of xs is never used",
+			CWE:         "CWE-1",
+			Fingerprint: "other",
+		}
+		kept, _ := DedupAgainstAnalyzers([]model.Finding{llmF}, []model.Finding{an}, 2)
+		if len(kept) != 1 {
+			t.Fatalf("kept = %d, want 1 (known CWE and titles fail Jaccard)", len(kept))
+		}
+	})
+	t.Run("spans-only structural source sink keep", func(t *testing.T) {
+		llmF := wipeFinding("sql-injection", 5, wipeL5)
+		llmF.Category = "security"
+		llmF.CWE = ""
+		llmF.Evidence = []model.EvidenceSpan{
+			{Path: wipeFile, StartLine: 4, EndLine: 4, Snippet: wipeL4},
+			{Path: wipeFile, StartLine: 5, EndLine: 5, Snippet: wipeL5},
+		}
+		an := model.Finding{
+			Origin:      model.OriginAnalyzer,
+			Tool:        "staticcheck",
+			Category:    "analyzer",
+			RuleID:      "SA4006",
+			Path:        wipeFile,
+			Line:        5,
+			Title:       "this value of xs is never used",
+			Fingerprint: "other",
+		}
+		kept, _ := DedupAgainstAnalyzers([]model.Finding{llmF}, []model.Finding{an}, 2)
+		if len(kept) != 1 {
+			t.Fatalf("kept = %d, want 1 (two distinct sites the analyzer did not name)", len(kept))
+		}
+	})
+	t.Run("spans-only same site drop", func(t *testing.T) {
+		llmF := wipeFinding("unused-write", 5, wipeL5)
+		llmF.Title = "this value of xs is never used"
+		llmF.Description = "staticcheck SA4006: value never used"
+		llmF.Evidence = []model.EvidenceSpan{
+			{Path: wipeFile, StartLine: 5, EndLine: 5, Snippet: wipeL5},
+			{Path: wipeFile, StartLine: 5, EndLine: 5, Snippet: wipeL5 + " // echo"},
+		}
+		an := model.Finding{
+			Origin:      model.OriginAnalyzer,
+			Tool:        "staticcheck",
+			Category:    "analyzer",
+			RuleID:      "SA4006",
+			Path:        wipeFile,
+			Line:        5,
+			Title:       "this value of xs is never used",
+			Fingerprint: "other",
+		}
+		kept, _ := DedupAgainstAnalyzers([]model.Finding{llmF}, []model.Finding{an}, 2)
+		if len(kept) != 0 {
+			t.Fatalf("kept = %d, want 0 (chatty extra span on the same site)", len(kept))
+		}
+	})
+	t.Run("both cwe and structural spans keep", func(t *testing.T) {
+		llmF := wipeFinding("sql-injection", 5, wipeL5)
+		llmF.Category = "security"
+		llmF.Title = "sql injection from form value"
+		llmF.CWE = "CWE-89"
+		llmF.Evidence = []model.EvidenceSpan{
+			{Path: wipeFile, StartLine: 4, EndLine: 4, Snippet: wipeL4},
+			{Path: wipeFile, StartLine: 5, EndLine: 5, Snippet: wipeL5},
+		}
+		an := model.Finding{
+			Origin:      model.OriginAnalyzer,
+			Tool:        "cppcheck",
+			Category:    "analyzer",
+			RuleID:      "unreadVariable",
+			Path:        wipeFile,
+			Line:        5,
+			Title:       "this value of xs is never used",
+			CWE:         "CWE-1",
+			Fingerprint: "other",
+		}
+		kept, _ := DedupAgainstAnalyzers([]model.Finding{llmF}, []model.Finding{an}, 2)
+		if len(kept) != 1 {
+			t.Fatalf("kept = %d, want 1 (different CWE with dissimilar titles and structural spans)", len(kept))
+		}
+	})
 }
 
 func TestDedupDropsProximityRestatement(t *testing.T) {

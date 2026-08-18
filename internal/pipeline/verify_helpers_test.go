@@ -150,7 +150,7 @@ func upheldBody() string {
 }
 
 func refutedBody() string {
-	return `{"verdict":"refuted","reason":"xs[i] = 0 is a write the loop already bounds; the claim does not follow"}`
+	return `{"verdict":"refuted","reason":"i <= len(xs) is the loop bound in the hunk; the write does not overrun"}`
 }
 
 func uncertainBody() string {

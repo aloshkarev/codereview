@@ -2,6 +2,8 @@ package pipeline
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -37,12 +39,13 @@ type criticJob struct {
 }
 
 type criticResult struct {
-	finding model.Finding
-	verdict CriticVerdict
-	reason  string
-	usage   llm.Usage
-	drop    bool
-	degrade bool
+	finding    model.Finding
+	verdict    CriticVerdict
+	reason     string
+	criticText string
+	usage      llm.Usage
+	drop       bool
+	degrade    bool
 }
 
 func (v *Verify) critiqueAll(ctx context.Context, st *State, grounded []model.Finding) ([]model.Finding, []Rejection, llm.Usage, bool) {
@@ -81,9 +84,10 @@ func (v *Verify) critiqueAll(ctx context.Context, st *State, grounded []model.Fi
 		}
 		if r.drop {
 			rejected = append(rejected, Rejection{
-				Finding: r.finding,
-				Stage:   "critic",
-				Reasons: []string{r.reason},
+				Finding:      r.finding,
+				Stage:        "critic",
+				Reasons:      []string{r.reason},
+				CriticReason: r.criticText,
 			})
 			continue
 		}
@@ -194,7 +198,7 @@ func (v *Verify) critiqueOne(ctx context.Context, job criticJob) criticResult {
 	for _, sp := range job.finding.Evidence {
 		provided += "\n" + sp.Snippet
 	}
-	verdict, usable := parseCritic(out, provided)
+	verdict, usable := parseCritic(out, provided, job.finding, job.hunk)
 	if !usable {
 		f.VerifyNotes = appendNote(f.VerifyNotes, ReasonCriticUnusable)
 		return criticResult{
@@ -209,11 +213,12 @@ func (v *Verify) critiqueOne(ctx context.Context, job criticJob) criticResult {
 	switch verdict {
 	case VerdictRefuted:
 		return criticResult{
-			finding: f,
-			verdict: verdict,
-			reason:  ReasonCriticRefuted,
-			usage:   resp.Usage,
-			drop:    true,
+			finding:    f,
+			verdict:    verdict,
+			reason:     ReasonCriticRefuted,
+			criticText: capCriticReason(out.Reason, job.finding, job.hunk),
+			usage:      resp.Usage,
+			drop:       true,
 		}
 	case VerdictUpheld:
 		f.VerifyNotes = appendNote(f.VerifyNotes, "critic:upheld")
@@ -223,7 +228,7 @@ func (v *Verify) critiqueOne(ctx context.Context, job criticJob) criticResult {
 	return criticResult{finding: f, verdict: verdict, usage: resp.Usage}
 }
 
-func parseCritic(out criticAnswer, provided string) (CriticVerdict, bool) {
+func parseCritic(out criticAnswer, provided string, f model.Finding, hunk model.Hunk) (CriticVerdict, bool) {
 	v := CriticVerdict(strings.ToLower(strings.TrimSpace(out.Verdict)))
 	reason := strings.TrimSpace(out.Reason)
 	if reason == "" {
@@ -236,10 +241,152 @@ func parseCritic(out criticAnswer, provided string) (CriticVerdict, bool) {
 		if !evidenceBearing(reason, provided) {
 			return VerdictUncertain, false
 		}
+		if !refuteCitesCounterSpan(reason, f, hunk) {
+			return VerdictUncertain, false
+		}
 		return v, true
 	default:
 		return VerdictUncertain, false
 	}
+}
+
+func refuteCitesCounterSpan(reason string, f model.Finding, hunk model.Hunk) bool {
+	prepared := prepareSnippet(reason)
+	rN := model.NormalizeCode(prepared)
+	rC := compactCode(rN)
+	covered := map[int]struct{}{}
+	for _, sp := range f.Evidence {
+		if sp.Path != "" && sp.Path != f.Path {
+			continue
+		}
+		for ln := sp.StartLine; ln <= sp.EndLine; ln++ {
+			covered[ln] = struct{}{}
+		}
+	}
+	for _, ln := range hunk.Lines {
+		if ln.NewLine < 1 {
+			continue
+		}
+		if _, same := covered[ln.NewLine]; same {
+			continue
+		}
+		ciN := model.NormalizeCode(prepareSnippet(ln.Text))
+		if utf8.RuneCountInString(ciN) < minSnippetRunes {
+			continue
+		}
+		if reasonQuotesCited(rN, rC, ciN) {
+			return true
+		}
+	}
+	return false
+}
+
+func reasonQuotesCited(reasonN, reasonC, citedN string) bool {
+	if utf8.RuneCountInString(citedN) >= minSnippetRunes && tokenBoundedContains(reasonN, citedN) {
+		return true
+	}
+	citedC := compactCode(citedN)
+	if utf8.RuneCountInString(citedC) >= minSnippetRunes && tokenBoundedContains(reasonC, citedC) {
+		return true
+	}
+	rs := []rune(citedN)
+	for n := len(rs); n >= minSnippetRunes; n-- {
+		for i := 0; i+n <= len(rs); i++ {
+			frag := string(rs[i : i+n])
+			start := runeOffset(citedN, i)
+			end := runeOffset(citedN, i+n)
+			if !tokenBoundaryAt(citedN, start, end) {
+				continue
+			}
+			if tokenBoundedContains(reasonN, frag) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func runeOffset(s string, n int) int {
+	if n <= 0 {
+		return 0
+	}
+	i := 0
+	for idx := range s {
+		if i == n {
+			return idx
+		}
+		i++
+	}
+	return len(s)
+}
+
+func capCriticReason(reason string, f model.Finding, hunk model.Hunk) string {
+	scrubbed := scrubCriticReason(reason, f, hunk)
+	rs := []rune(scrubbed)
+	if len(rs) > criticReasonRuneCap {
+		return string(rs[:criticReasonRuneCap])
+	}
+	return scrubbed
+}
+
+func scrubCriticReason(reason string, f model.Finding, hunk model.Hunk) string {
+	out := reason
+	hadRedaction := false
+	replaced := false
+	for _, sp := range f.Evidence {
+		if !strings.Contains(sp.Snippet, "***") {
+			continue
+		}
+		hadRedaction = true
+		cited := citedFromHunk(hunk, sp)
+		sn := model.NormalizeCode(prepareSnippet(sp.Snippet))
+		ci := model.NormalizeCode(prepareSnippet(cited))
+		for _, g := range redactedGaps(sn, ci) {
+			if g == "" {
+				continue
+			}
+			if strings.Contains(out, g) {
+				out = strings.ReplaceAll(out, g, "***")
+				replaced = true
+			}
+		}
+	}
+	if hadRedaction && !replaced && looksUnredacted(reason, f) {
+		return "sha256:" + shortHash(reason)
+	}
+	return out
+}
+
+func citedFromHunk(hunk model.Hunk, sp model.EvidenceSpan) string {
+	var b strings.Builder
+	for _, ln := range hunk.Lines {
+		if ln.NewLine < sp.StartLine || ln.NewLine > sp.EndLine {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(ln.Text)
+	}
+	return b.String()
+}
+
+func looksUnredacted(reason string, f model.Finding) bool {
+	for _, sp := range f.Evidence {
+		if !strings.Contains(sp.Snippet, "***") {
+			continue
+		}
+		lhs := strings.SplitN(sp.Snippet, "***", 2)[0]
+		if strings.TrimSpace(lhs) != "" && strings.Contains(reason, strings.TrimSpace(lhs)) && !strings.Contains(reason, "***") {
+			return true
+		}
+	}
+	return false
+}
+
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:8])
 }
 
 func evidenceBearing(reason, provided string) bool {

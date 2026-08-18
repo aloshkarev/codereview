@@ -201,7 +201,7 @@ func TestGroundingSecurityRedactedSecretShapeSurvivesWithOneSpan(t *testing.T) {
 	}
 }
 
-func TestGroundingSecurityInjectionShapeRequiresTwoSpans(t *testing.T) {
+func TestGroundingSecurityInjectionTwoSpansStillGrounds(t *testing.T) {
 	src := "package p\n\nq := req.FormValue(\"q\")\n_, _ = db.Query(q)\n"
 	files := memFiles{"db.go": src}
 	cs := &model.ChangeSet{Files: []model.FileChange{{
@@ -230,11 +230,8 @@ func TestGroundingSecurityInjectionShapeRequiresTwoSpans(t *testing.T) {
 		}},
 	}
 	got := CheckGrounding(one, files, cs, securityReq())
-	if got.Grounded {
-		t.Fatal("injection shape with one span was grounded")
-	}
-	if !hasReason(got.Reasons, ReasonTooFewSpans) {
-		t.Errorf("reasons = %v, want too_few_spans", got.Reasons)
+	if !got.Grounded {
+		t.Fatalf("one matching sink span is shape B (LHS-only residual); reasons = %v", got.Reasons)
 	}
 
 	two := one
@@ -321,5 +318,162 @@ func TestGroundingDoesNotUseModel(t *testing.T) {
 	got := CheckGrounding(f, wipeFiles(), wipeChange(), correctnessReq())
 	if !got.Grounded {
 		t.Fatalf("expected grounded, got %v", got.Reasons)
+	}
+}
+
+func TestGroundingSecurityTLSOffShapeSurvivesWithOneSpan(t *testing.T) {
+	src := "package p\n\nfunc cfg() *tls.Config {\n\treturn &tls.Config{InsecureSkipVerify: true}\n}\n"
+	files := memFiles{"tls.go": src}
+	cs := &model.ChangeSet{Files: []model.FileChange{{
+		NewPath:  "tls.go",
+		OldPath:  "tls.go",
+		Language: model.LangGo,
+		Hunks: []model.Hunk{{
+			Lines: []model.Line{
+				{Kind: model.LineAdded, NewLine: 4, Text: "\treturn &tls.Config{InsecureSkipVerify: true}"},
+			},
+		}},
+	}}}
+	f := model.Finding{
+		RuleID:     "crev.security.tls-off",
+		Category:   "security",
+		Title:      "TLS verification disabled",
+		Path:       "tls.go",
+		Line:       4,
+		EndLine:    4,
+		Confidence: 0.9,
+		Severity:   model.SeverityBlocker,
+		Origin:     model.OriginLLM,
+		Evidence: []model.EvidenceSpan{{
+			Path:      "tls.go",
+			StartLine: 4,
+			EndLine:   4,
+			Snippet:   "InsecureSkipVerify: true",
+		}},
+	}
+	got := CheckGrounding(f, files, cs, securityReq())
+	if !got.Grounded {
+		t.Fatalf("TLS-off one-span flag rejected, reasons = %v", got.Reasons)
+	}
+	if hasReason(got.Reasons, ReasonTooFewSpans) {
+		t.Errorf("TLS-off must not be recorded as too_few_spans: %v", got.Reasons)
+	}
+}
+
+func TestGroundingRejectsWildcardRedaction(t *testing.T) {
+	src := "package p\n\nq := req.FormValue(\"q\")\n_, _ = db.Query(q)\n"
+	files := memFiles{"db.go": src}
+	cs := &model.ChangeSet{Files: []model.FileChange{{
+		NewPath:  "db.go",
+		OldPath:  "db.go",
+		Language: model.LangGo,
+		Hunks: []model.Hunk{{
+			Lines: []model.Line{
+				{Kind: model.LineAdded, NewLine: 3, Text: "q := req.FormValue(\"q\")"},
+				{Kind: model.LineAdded, NewLine: 4, Text: "_, _ = db.Query(q)"},
+			},
+		}},
+	}}}
+	base := model.Finding{
+		RuleID:     "crev.security.sql-injection",
+		Category:   "security",
+		Title:      "sql injection",
+		Path:       "db.go",
+		Line:       4,
+		EndLine:    4,
+		Confidence: 0.9,
+		Severity:   model.SeverityBlocker,
+		Origin:     model.OriginLLM,
+	}
+	for _, snip := range []string{"***", "db.Query(q)***"} {
+		f := base
+		f.Evidence = []model.EvidenceSpan{{Path: "db.go", StartLine: 4, EndLine: 4, Snippet: snip}}
+		got := CheckGrounding(f, files, cs, securityReq())
+		if got.Grounded {
+			t.Errorf("snippet %q grounded (wildcard launder)", snip)
+		}
+		if !hasReason(got.Reasons, ReasonSpanMismatch) && !hasReason(got.Reasons, ReasonTooFewSpans) {
+			t.Errorf("snippet %q reasons = %v, want span_mismatch or too_few_spans", snip, got.Reasons)
+		}
+	}
+}
+
+func TestGroundingRejectsShortAndIntraTokenSnippets(t *testing.T) {
+	cited := wipeL5
+	for _, sn := range []string{"0", "i", "=", "{", "=0", "s[i]", "[", "]", "x", "s"} {
+		if spanMatches(sn, cited, false) {
+			t.Errorf("snippet %q matched %q", sn, cited)
+		}
+		f := wipeFinding("short", 5, sn)
+		got := CheckGrounding(f, wipeFiles(), wipeChange(), correctnessReq())
+		if got.Grounded {
+			t.Errorf("snippet %q was grounded", sn)
+		}
+		if !hasReason(got.Reasons, ReasonSpanMismatch) {
+			t.Errorf("snippet %q reasons = %v, want span_mismatch", sn, got.Reasons)
+		}
+	}
+	if spanMatches("len(xs)", wipeL4, false) {
+		// residual: a real 7-rune substring of the for-line still grounds
+	} else {
+		t.Error("len(xs) on the for-line is the MinSpans=1 residual and must still match")
+	}
+}
+
+func TestGroundingAcceptsShortestLegitimateSpan(t *testing.T) {
+	if !spanMatches("if(!p)", "if(!p) return;", false) {
+		t.Fatal("if(!p) is the shortest legitimate span (6 runes) and must match")
+	}
+	if !spanMatches("free(p)", "free(p);", false) {
+		t.Fatal("free(p) must match")
+	}
+	if spanMatches("eval(", "eval(user)", false) {
+		t.Fatal("eval( is 5 runes and must stay below the floor")
+	}
+}
+
+func TestGroundingAcceptsWeakModelPunctuation(t *testing.T) {
+	cases := []string{
+		wipeL5 + ";",
+		"+" + wipeL5,
+		"+ " + wipeL5,
+		"xs[i] = \u201c0\u201d",
+	}
+	for _, sn := range cases {
+		f := wipeFinding("punct", 5, sn)
+		got := CheckGrounding(f, wipeFiles(), wipeChange(), correctnessReq())
+		if !got.Grounded {
+			t.Errorf("snippet %q rejected, reasons = %v", sn, got.Reasons)
+		}
+	}
+}
+
+func TestGroundingPunctuationNormDoesNotReopenShortMatch(t *testing.T) {
+	for _, sn := range []string{"+0", "{;", "\u201ci\u201d", ";"} {
+		if spanMatches(sn, wipeL5, false) {
+			t.Errorf("punctuation-normalised %q matched", sn)
+		}
+	}
+}
+
+func TestGroundingRejectionOmitsOutOfDiffKeepNote(t *testing.T) {
+	req := correctnessReq()
+	req.PrimaryOnChangedLine = false
+	f := wipeFinding("mismatch", 3, "eval(user_input)")
+	got := CheckGrounding(f, wipeFiles(), wipeChange(), req)
+	if got.Grounded {
+		t.Fatal("mismatched snippet was grounded")
+	}
+	if hasReason(got.Reasons, ReasonOutOfDiff) {
+		t.Errorf("rejection reasons include keep-note out-of-diff: %v", got.Reasons)
+	}
+	if !hasReason(got.Reasons, ReasonSpanMismatch) {
+		t.Errorf("reasons = %v, want span_mismatch", got.Reasons)
+	}
+}
+
+func TestCompactIEqualsZeroIsNotASubstring(t *testing.T) {
+	if spanMatches("i=0", wipeL5, false) {
+		t.Fatal("i=0 must not match inside xs[i]=0 (] sits between i and =)")
 	}
 }

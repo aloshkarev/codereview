@@ -51,13 +51,65 @@ func analyzerCollision(f model.Finding, analyzers []model.Finding, proximity int
 }
 
 func addsInformation(llmF, an model.Finding) bool {
-	if llmF.CWE != "" && an.CWE != "" && llmF.CWE != an.CWE {
+	if cweAddsInformation(llmF, an) {
 		return true
 	}
-	if len(llmF.Evidence) >= 2 && len(llmF.Evidence) > len(an.Evidence) {
-		return true
+	return hasStructuralExtraSpans(llmF, an)
+}
+
+func cweAddsInformation(llmF, an model.Finding) bool {
+	llmN, llmOK := cweNumber(llmF.CWE)
+	anN, anOK := cweNumber(an.CWE)
+	if !llmOK || !anOK || llmN == anN {
+		return false
 	}
-	return false
+	// A different CWE is added information only when titles are not
+	// the same claim with a sticker.
+	return jaccard(titleTokens(llmF.Title), titleTokens(an.Title)) < 0.5
+}
+
+func hasStructuralExtraSpans(llmF, an model.Finding) bool {
+	if !distinctEvidenceSites(llmF.Evidence) {
+		return false
+	}
+	for _, sp := range llmF.Evidence {
+		if sp.Path != "" && sp.Path != an.Path {
+			return true
+		}
+	}
+	// Same path: a source/sink pair the analyzer did not itself locate.
+	return distinctEvidenceSiteCount(an.Evidence) < 2
+}
+
+func distinctEvidenceSites(spans []model.EvidenceSpan) bool {
+	return distinctEvidenceSiteCount(spans) >= 2
+}
+
+func distinctEvidenceSiteCount(spans []model.EvidenceSpan) int {
+	seen := make(map[string]struct{}, len(spans))
+	for _, sp := range spans {
+		k := sp.Path + "\x00" + itoa(sp.StartLine) + "\x00" + itoa(sp.EndLine)
+		seen[k] = struct{}{}
+	}
+	return len(seen)
+}
+
+func cweNumber(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", false
+	}
+	u := strings.ToUpper(s)
+	u = strings.TrimPrefix(u, "CWE-")
+	if u == "" {
+		return "", false
+	}
+	for _, r := range u {
+		if r < '0' || r > '9' {
+			return "", false
+		}
+	}
+	return u, true
 }
 
 func sameEssentialClaim(llmF, an model.Finding) bool {
