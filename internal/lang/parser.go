@@ -23,7 +23,7 @@ type langState struct {
 // Parser extracts definitions and identifiers using tree-sitter.
 //
 // It is safe for concurrent use: Definitions, EnclosingDefinition,
-// ReferencedIdentifiers and IdentifierOccurrences may run in parallel
+// ReferencedIdentifiers, IdentifierOccurrences and SourceTokens may run in parallel
 // across goroutines. Each call
 // borrows its own ts.Parser from a per-language free-list (an idle slice
 // guarded by mu) so workers do not serialize on a single Parse. Cached

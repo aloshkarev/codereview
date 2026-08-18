@@ -209,10 +209,65 @@ func TestTriageConsultDisabledIsDeterministicRulesOnly(t *testing.T) {
 }
 
 func TestTriagePassCapDropsLowestRankedAndRecordsDrop(t *testing.T) {
-	capN := 2
-	review := testReview()
-	review.Triage.MaxPasses = &capN
 	off := false
+	mk := func(capN int) *Plan {
+		t.Helper()
+		review := testReview()
+		review.Triage.MaxPasses = &capN
+		review.Triage.ConsultModel = &off
+		st := &State{Change: &model.ChangeSet{Files: []model.FileChange{
+			fileChange("a.go", model.LangGo, "mu.Lock()", "shared++", "mu.Unlock()"),
+			fileChange("b.go", model.LangGo, "x := 1"),
+		}}}
+		return runPlan(t, panicCompleter{}, review, st, nil)
+	}
+
+	atLimit := mk(3)
+	if len(atLimit.Dropped) != 0 {
+		t.Fatalf("cap==3 Dropped=%v, want empty", atLimit.Dropped)
+	}
+	for _, h := range atLimit.Hunks {
+		for _, d := range h.Decisions {
+			if !d.Selected {
+				continue
+			}
+			found := false
+			for _, p := range h.Passes {
+				if p.Class == d.Class {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("%s %s Selected but missing from Passes", h.Ref.Path, d.Class)
+			}
+		}
+	}
+
+	oneOver := mk(2)
+	if len(oneOver.Dropped) != 1 {
+		t.Fatalf("cap==2 Dropped=%d, want 1", len(oneOver.Dropped))
+	}
+	d0 := oneOver.Dropped[0]
+	if d0.Pass.Ref.Path != "b.go" || d0.Pass.Class != rules.ClassCorrectness {
+		t.Errorf("dropped %+v, want b.go correctness", d0.Pass)
+	}
+	if d0.Reason != ReasonBudgetDropped {
+		t.Errorf("drop reason = %q", d0.Reason)
+	}
+	if d0.Rank.ClassWeight != classWeight(rules.ClassCorrectness) || d0.Rank.Path != "b.go" {
+		t.Errorf("rank %+v missing class weight / path", d0.Rank)
+	}
+	b := oneOver.Hunks[1]
+	assertClass(t, b.Decisions, rules.ClassCorrectness, StatusReject, ReasonBudgetDropped)
+	for _, p := range b.Passes {
+		if p.Class == rules.ClassCorrectness {
+			t.Fatal("b.go still has a correctness pass after budget drop")
+		}
+	}
+
+	review := testReview()
+	capN := 2
+	review.Triage.MaxPasses = &capN
 	review.Triage.ConsultModel = &off
 	st := &State{
 		Change: &model.ChangeSet{Files: []model.FileChange{
@@ -251,6 +306,15 @@ func TestTriagePassCapDropsLowestRankedAndRecordsDrop(t *testing.T) {
 		}
 		if d.Pass.Ref.Path != "clean.go" {
 			t.Errorf("dropped path = %q, want clean.go", d.Pass.Ref.Path)
+		}
+		if d.Rank.Path == "" || d.Rank.Class == "" {
+			t.Errorf("dropped rank not recorded: %+v", d.Rank)
+		}
+		for _, h := range plan.Hunks {
+			if h.Ref.Path != d.Pass.Ref.Path {
+				continue
+			}
+			assertClass(t, h.Decisions, d.Pass.Class, StatusReject, ReasonBudgetDropped)
 		}
 	}
 }
@@ -381,6 +445,76 @@ func TestTriageGoConcurrencyUsesLanguagePack(t *testing.T) {
 	if !found {
 		t.Fatal("expected a concurrency pass")
 	}
+}
+
+func TestTriageUnusedStaleContextStaysFresh(t *testing.T) {
+	off := false
+	review := testReview()
+	review.Triage.ConsultModel = &off
+	st := &State{Change: &model.ChangeSet{Files: []model.FileChange{
+		fileChange("plain.go", model.LangGo, "x := 1"),
+	}}}
+	ref := HunkRef{FileIndex: 0, HunkIndex: 0, Path: "plain.go", Language: model.LangGo}
+	ctxMap := map[HunkRef]revctx.Pack{
+		ref: {
+			Freshness: revctx.FreshnessStale,
+			Items: []revctx.Item{{
+				Kind:    revctx.KindCallers,
+				Path:    "caller.go",
+				Symbol:  "Caller",
+				Content: "Public()",
+			}},
+		},
+	}
+	plan := runPlan(t, panicCompleter{}, review, st, ctxMap)
+	h := plan.Hunks[0]
+	if h.UsedStaleContext {
+		t.Error("UsedStaleContext = true, want false")
+	}
+	if h.ContextFreshness != revctx.FreshnessFresh {
+		t.Errorf("ContextFreshness = %q, want fresh", h.ContextFreshness)
+	}
+}
+
+func TestTriageUnknownEnumValueDoesNotDegrade(t *testing.T) {
+	fake := llm.NewFake(map[string]string{
+		"triage": `{"classes":["correctness","error_handling","not_a_class"]}`,
+	})
+	review := testReview()
+	st := &State{Change: &model.ChangeSet{Files: []model.FileChange{
+		fileChange("err.go", model.LangGo, "if err != nil {", "    return err", "}"),
+	}}}
+	plan := runPlan(t, fake, review, st, nil)
+	if plan.Degraded {
+		t.Fatal("unknown enum value must be discarded, not degrade the plan")
+	}
+	assertClass(t, plan.Hunks[0].Decisions, rules.ClassErrorHandling, StatusSelect, ReasonModelSelected)
+}
+
+func TestTriageConsultPromptNamesUncertainClasses(t *testing.T) {
+	fake := llm.NewFake(map[string]string{
+		"triage": `{"classes":["correctness","error_handling"]}`,
+	})
+	review := testReview()
+	st := &State{Change: &model.ChangeSet{Files: []model.FileChange{
+		fileChange("err.go", model.LangGo, "if err != nil {", "    return err", "}"),
+	}}}
+	runPlan(t, fake, review, st, nil)
+	if len(fake.Requests) != 1 {
+		t.Fatalf("Complete calls = %d, want 1", len(fake.Requests))
+	}
+	sys := fake.Requests[0].System
+	if !strings.Contains(sys, "error_handling") {
+		t.Errorf("consult prompt did not name uncertain class:\n%s", sys)
+	}
+	if strings.Contains(sys, "- security") {
+		t.Errorf("consult prompt listed a rule-decided class:\n%s", sys)
+	}
+}
+
+func TestJSONTagInStringDoesNotSelectAPI(t *testing.T) {
+	ds := eval(model.LangGo, `msg := "json: omitempty"`, "x := 1")
+	assertClass(t, ds, rules.ClassAPIContract, StatusReject, ReasonNoAPI)
 }
 
 func encodePlan(t *testing.T, p *Plan) []byte {

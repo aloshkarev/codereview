@@ -39,8 +39,23 @@ type Pass struct {
 }
 
 type DroppedPass struct {
-	Pass   Pass   `json:"pass"`
-	Reason string `json:"reason"`
+	Pass   Pass    `json:"pass"`
+	Reason string  `json:"reason"`
+	Rank   RankKey `json:"rank"`
+}
+
+// RankKey is the deterministic budget key that caused a drop, so a
+// consumer can audit why this pass lost to others.
+type RankKey struct {
+	LinterCount  int    `json:"linter_count"`
+	MaxSeverity  int    `json:"max_severity"`
+	ClassWeight  int    `json:"class_weight"`
+	BlastRadius  int    `json:"blast_radius"`
+	ChangedLines int    `json:"changed_lines"`
+	Path         string `json:"path"`
+	FileIndex    int    `json:"file_index"`
+	HunkIndex    int    `json:"hunk_index"`
+	Class        string `json:"class"`
 }
 
 type HunkPlan struct {

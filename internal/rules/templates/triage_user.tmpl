@@ -1,4 +1,4 @@
-Select risk classes for this hunk. Return JSON {"classes":[...]} using only the names listed in the system prompt. Include correctness. If nothing else applies, return {"classes":["correctness"]}.
+Decide which of the listed classes apply to this hunk. Return JSON {"classes":[...]} using only the names listed in the system prompt. Always include correctness. Include each other listed class to confirm it; omit it only when you are confident it does not apply.
 
 File: {{.Path}}
 Language: {{.Language}}

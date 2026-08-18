@@ -162,16 +162,17 @@ func (t *Triage) planHunk(ctx context.Context, job hunkJob, findings []model.Fin
 		Findings: overlap,
 		Symbols:  t.syms[job.ref],
 	}
+	in = attachTokens(in)
 	decisions := Evaluate(in)
 	pack, usedCtx := t.packFor(job.ref)
 	blast := t.blast(job.ref, pack, in.Symbols)
 	decisions, usedCtx = resolveContext(decisions, blast, usedCtx)
-	fresh := pack.Freshness
-	if fresh == "" {
-		if usedCtx {
-			fresh = revctx.FreshnessUnknown
+	fresh := revctx.FreshnessFresh
+	if usedCtx {
+		if pack.Freshness != "" {
+			fresh = pack.Freshness
 		} else {
-			fresh = revctx.FreshnessFresh
+			fresh = revctx.FreshnessUnknown
 		}
 	}
 	degraded := false
@@ -263,7 +264,7 @@ func resolveContext(ds []ClassDecision, blast int, havePack bool) ([]ClassDecisi
 		}
 		used = havePack || blast > 0
 		if blast <= 0 {
-			out[i] = rejectClass(d.Class, ReasonNoAPI)
+			out[i] = rejectClass(d.Class, ReasonExportedBodyNoCallers)
 		}
 	}
 	return out, used
@@ -293,14 +294,25 @@ func selectUncertain(ds []ClassDecision) []ClassDecision {
 	return out
 }
 
+func consideredClasses(ds []ClassDecision) []string {
+	out := make([]string, 0, 2)
+	for _, d := range ds {
+		if d.Status == StatusUncertain {
+			out = append(out, string(d.Class))
+		}
+	}
+	return out
+}
+
 func (t *Triage) consult(ctx context.Context, job hunkJob, ds []ClassDecision) ([]ClassDecision, bool, []string) {
 	if t.client == nil || t.reg == nil {
 		return selectUncertain(ds), true, []string{"triage model unavailable"}
 	}
 	prompt, err := t.reg.RenderTriage(rules.TriageInput{
-		Path:     job.ref.Path,
-		Language: job.ref.Language,
-		Hunk:     hunkText(job.hunk),
+		Path:       job.ref.Path,
+		Language:   job.ref.Language,
+		Hunk:       hunkText(job.hunk),
+		Considered: consideredClasses(ds),
 	})
 	if err != nil {
 		return selectUncertain(ds), true, []string{"triage prompt: " + err.Error()}
@@ -447,15 +459,42 @@ func (t *Triage) applyBudget(plan *Plan) {
 	}
 	dropped := make([]DroppedPass, 0, len(all)-keep)
 	for _, r := range all[keep:] {
-		dropped = append(dropped, DroppedPass{Pass: r.pass, Reason: ReasonBudgetDropped})
+		dropped = append(dropped, DroppedPass{
+			Pass:   r.pass,
+			Reason: ReasonBudgetDropped,
+			Rank: RankKey{
+				LinterCount:  r.linter,
+				MaxSeverity:  r.sev,
+				ClassWeight:  r.weight,
+				BlastRadius:  r.blast,
+				ChangedLines: r.lines,
+				Path:         r.pass.Ref.Path,
+				FileIndex:    r.pass.Ref.FileIndex,
+				HunkIndex:    r.pass.Ref.HunkIndex,
+				Class:        string(r.pass.Class),
+			},
+		})
 	}
 	plan.Dropped = dropped
+	droppedKey := make(map[key]struct{}, len(dropped))
+	for _, d := range dropped {
+		droppedKey[key{d.Pass.Ref.FileIndex, d.Pass.Ref.HunkIndex, d.Pass.Class}] = struct{}{}
+	}
 	for i := range plan.Hunks {
 		h := &plan.Hunks[i]
 		next := make([]Pass, 0, len(h.Passes))
 		for _, p := range h.Passes {
-			if _, ok := kept[key{p.Ref.FileIndex, p.Ref.HunkIndex, p.Class}]; ok {
+			k := key{p.Ref.FileIndex, p.Ref.HunkIndex, p.Class}
+			if _, ok := kept[k]; ok {
 				next = append(next, p)
+				continue
+			}
+			if _, ok := droppedKey[k]; ok {
+				for di, d := range h.Decisions {
+					if d.Class == p.Class {
+						h.Decisions[di] = rejectClass(p.Class, ReasonBudgetDropped)
+					}
+				}
 			}
 		}
 		h.Passes = next

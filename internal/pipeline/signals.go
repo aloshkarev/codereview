@@ -19,32 +19,34 @@ const (
 )
 
 const (
-	ReasonAlwaysCorrectness = "rule:always-correctness"
-	ReasonNoConcurrency     = "rule:no-concurrency-signal"
-	ReasonConcurrency       = "rule:concurrency-signal"
-	ReasonPythonNoMemory    = "rule:python-no-memory"
-	ReasonNoMemory          = "rule:no-memory-signal"
-	ReasonMemory            = "rule:memory-signal"
-	ReasonNoError           = "rule:no-error-signal"
-	ReasonErrorSwallow      = "rule:error-swallow"
-	ReasonErrorAmbiguous    = "rule:error-present-ambiguous"
-	ReasonNoSecurity        = "rule:no-security-signal"
-	ReasonSecurity          = "rule:security-sink"
-	ReasonNoAPI             = "rule:no-api-signal"
-	ReasonExportedSig       = "rule:exported-signature"
-	ReasonExportedBody      = "rule:exported-body-ambiguous"
-	ReasonNoResource        = "rule:no-resource-signal"
-	ReasonResource          = "rule:resource-acquire"
-	ReasonNoPerformance     = "rule:no-performance-shape"
-	ReasonPerformanceLoop   = "rule:performance-loop"
-	ReasonPerformanceBatch  = "rule:performance-batch"
-	ReasonPerformanceLockIO = "rule:performance-lock-io"
-	ReasonClassDisabled     = "rule:class-disabled"
-	ReasonNotInPasses       = "rule:not-in-passes"
-	ReasonPackDisabled      = "rule:pack-disabled"
-	ReasonModelSelected     = "model:selected"
-	ReasonModelNotSelected  = "model:not-selected"
-	ReasonBudgetDropped     = "budget:dropped"
+	ReasonAlwaysCorrectness     = "rule:always-correctness"
+	ReasonCommentOnly           = "rule:comment-only"
+	ReasonNoConcurrency         = "rule:no-concurrency-signal"
+	ReasonConcurrency           = "rule:concurrency-signal"
+	ReasonPythonNoMemory        = "rule:python-no-memory"
+	ReasonNoMemory              = "rule:no-memory-signal"
+	ReasonMemory                = "rule:memory-signal"
+	ReasonNoError               = "rule:no-error-signal"
+	ReasonErrorSwallow          = "rule:error-swallow"
+	ReasonErrorAmbiguous        = "rule:error-present-ambiguous"
+	ReasonNoSecurity            = "rule:no-security-signal"
+	ReasonSecurity              = "rule:security-sink"
+	ReasonNoAPI                 = "rule:no-api-signal"
+	ReasonExportedSig           = "rule:exported-signature"
+	ReasonExportedBody          = "rule:exported-body-ambiguous"
+	ReasonExportedBodyNoCallers = "rule:exported-body-no-callers"
+	ReasonNoResource            = "rule:no-resource-signal"
+	ReasonResource              = "rule:resource-acquire"
+	ReasonNoPerformance         = "rule:no-performance-shape"
+	ReasonPerformanceLoop       = "rule:performance-loop"
+	ReasonPerformanceBatch      = "rule:performance-batch"
+	ReasonPerformanceLockIO     = "rule:performance-lock-io"
+	ReasonClassDisabled         = "rule:class-disabled"
+	ReasonNotInPasses           = "rule:not-in-passes"
+	ReasonPackDisabled          = "rule:pack-disabled"
+	ReasonModelSelected         = "model:selected"
+	ReasonModelNotSelected      = "model:not-selected"
+	ReasonBudgetDropped         = "budget:dropped"
 )
 
 type ClassDecision struct {
@@ -54,13 +56,17 @@ type ClassDecision struct {
 	Selected bool            `json:"selected"`
 }
 
-// RuleInput is the pure-function view of one hunk. No I/O.
+// RuleInput is the pure-function view of one hunk. No I/O. Tokens are a
+// caller-provided parse of the hunk fragment (comments and string literals
+// already excluded).
 type RuleInput struct {
-	Language model.Language
-	Path     string
-	Hunk     model.Hunk
-	Findings []model.Finding
-	Symbols  []tslang.Symbol
+	Language  model.Language
+	Path      string
+	Hunk      model.Hunk
+	Findings  []model.Finding
+	Symbols   []tslang.Symbol
+	Tokens    tslang.SourceTokens
+	OldTokens tslang.SourceTokens
 }
 
 func selectClass(c rules.RiskClass, reason string) ClassDecision {
@@ -75,12 +81,42 @@ func uncertainClass(c rules.RiskClass, reason string) ClassDecision {
 	return ClassDecision{Class: c, Status: StatusUncertain, Reason: reason, Selected: false}
 }
 
+func identSet(tok tslang.SourceTokens, symbols []tslang.Symbol) map[string]struct{} {
+	m := make(map[string]struct{}, len(tok.Identifiers)+len(symbols))
+	for _, o := range tok.Identifiers {
+		m[o.Name] = struct{}{}
+	}
+	for _, s := range symbols {
+		if s.Name != "" {
+			m[s.Name] = struct{}{}
+		}
+	}
+	return m
+}
+
+func hasIdent(ids map[string]struct{}, names ...string) bool {
+	for _, n := range names {
+		if _, ok := ids[n]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasKind(tok tslang.SourceTokens, kinds ...string) bool {
+	for _, k := range kinds {
+		if tok.HasKind(k) {
+			return true
+		}
+	}
+	return false
+}
+
 // Evaluate classifies one hunk. Findings never add a class; they are ignored
 // here so a linter hit cannot manufacture a pass (T15 would drop restatements).
 func Evaluate(in RuleInput) []ClassDecision {
 	_ = in.Findings
-	newLines := viewLines(in.Language, in.Hunk, false)
-	allLines := viewLines(in.Language, in.Hunk, true)
+	ids := identSet(in.Tokens, in.Symbols)
 	out := make([]ClassDecision, 0, 8)
 	for _, class := range rules.AllRiskClasses() {
 		switch class {
@@ -88,10 +124,10 @@ func Evaluate(in RuleInput) []ClassDecision {
 			if hasNonCommentChange(in.Language, in.Hunk) {
 				out = append(out, selectClass(class, ReasonAlwaysCorrectness))
 			} else {
-				out = append(out, rejectClass(class, ReasonAlwaysCorrectness))
+				out = append(out, rejectClass(class, ReasonCommentOnly))
 			}
 		case rules.ClassConcurrency:
-			if containsAny(newLines, concurrencyNeedles) {
+			if concurrencySignal(in.Tokens, ids) {
 				out = append(out, selectClass(class, ReasonConcurrency))
 			} else {
 				out = append(out, rejectClass(class, ReasonNoConcurrency))
@@ -101,29 +137,29 @@ func Evaluate(in RuleInput) []ClassDecision {
 				out = append(out, rejectClass(class, ReasonPythonNoMemory))
 				break
 			}
-			if containsAny(newLines, memoryNeedles(in.Language)) {
+			if memorySignal(in.Language, in.Tokens, ids) {
 				out = append(out, selectClass(class, ReasonMemory))
 			} else {
 				out = append(out, rejectClass(class, ReasonNoMemory))
 			}
 		case rules.ClassErrorHandling:
-			out = append(out, decideError(newLines))
+			out = append(out, decideError(in.Tokens, ids))
 		case rules.ClassSecurity:
-			if containsAny(newLines, securityNeedles) {
+			if securitySignal(in.Language, in.Tokens, ids) {
 				out = append(out, selectClass(class, ReasonSecurity))
 			} else {
 				out = append(out, rejectClass(class, ReasonNoSecurity))
 			}
 		case rules.ClassAPIContract:
-			out = append(out, decideAPI(in.Language, allLines, newLines, in.Symbols))
+			out = append(out, decideAPI(in.Language, in.Tokens, in.OldTokens, in.Symbols))
 		case rules.ClassResource:
-			if containsAny(newLines, resourceNeedles) {
+			if resourceSignal(in.Language, ids) {
 				out = append(out, selectClass(class, ReasonResource))
 			} else {
 				out = append(out, rejectClass(class, ReasonNoResource))
 			}
 		case rules.ClassPerformance:
-			out = append(out, decidePerformance(newLines))
+			out = append(out, decidePerformance(in.Tokens, ids))
 		default:
 			out = append(out, rejectClass(class, ReasonClassDisabled))
 		}
@@ -131,56 +167,119 @@ func Evaluate(in RuleInput) []ClassDecision {
 	return out
 }
 
-func decideError(lines []string) ClassDecision {
-	blob := strings.Join(lines, "\n")
-	if isErrorSwallow(lines, blob) {
+func concurrencySignal(tok tslang.SourceTokens, ids map[string]struct{}) bool {
+	if hasKind(tok, "go_statement", "channel_type", "select_statement", "go", "chan") {
+		return true
+	}
+	return hasIdent(ids,
+		"Mutex", "RWMutex", "WaitGroup", "Lock", "Unlock", "RLock", "RUnlock",
+		"RwLock", "Arc", "Once", "Cond",
+		"threading", "asyncio", "multiprocessing", "errgroup",
+		"thread", "Thread", "spawn",
+		"pthread_mutex_lock", "pthread_mutex_unlock", "pthread_create",
+		"pthread_cond_wait", "pthread_rwlock_rdlock", "pthread_rwlock_wrlock",
+		"lock_guard", "unique_lock", "shared_mutex",
+		"atomic",
+	)
+}
+
+func memorySignal(lang model.Language, tok tslang.SourceTokens, ids map[string]struct{}) bool {
+	switch lang {
+	case model.LangGo:
+		return hasIdent(ids, "unsafe", "SliceHeader", "StringHeader", "uintptr")
+	case model.LangRust:
+		if hasKind(tok, "unsafe_block", "unsafe") {
+			return true
+		}
+		if strings.Contains(tok.CodeView, "as *") {
+			return true
+		}
+		return hasIdent(ids, "transmute", "MaybeUninit")
+	case model.LangCPP:
+		if hasKind(tok, "new_expression", "delete_expression", "new", "delete") {
+			return true
+		}
+		return hasIdent(ids,
+			"malloc", "calloc", "realloc", "free", "memcpy", "strcpy", "sprintf",
+			"unique_ptr", "shared_ptr", "string_view", "make_unique", "make_shared",
+		)
+	default:
+		return hasIdent(ids, "malloc", "calloc", "realloc", "free", "memcpy", "strcpy", "sprintf")
+	}
+}
+
+func decideError(tok tslang.SourceTokens, ids map[string]struct{}) ClassDecision {
+	if isErrorSwallow(tok, ids) {
 		return selectClass(rules.ClassErrorHandling, ReasonErrorSwallow)
 	}
-	if isErrorPresent(lines, blob) {
+	if isErrorPresent(tok, ids) {
 		return uncertainClass(rules.ClassErrorHandling, ReasonErrorAmbiguous)
 	}
 	return rejectClass(rules.ClassErrorHandling, ReasonNoError)
 }
 
-func isErrorSwallow(lines []string, blob string) bool {
-	if strings.Contains(blob, "_ = ") || strings.Contains(blob, "_= ") {
+func isErrorSwallow(tok tslang.SourceTokens, ids map[string]struct{}) bool {
+	if tok.ExceptPass || tok.CatchEmpty {
 		return true
 	}
-	if strings.Contains(blob, ".unwrap()") || strings.Contains(blob, ".expect(") {
+	if hasIdent(ids, "unwrap", "expect") {
 		return true
 	}
-	if strings.Contains(blob, "panic(") {
+	if _, blank := ids["_"]; blank {
+		if hasKind(tok, "call_expression", "call") {
+			return true
+		}
+		if _, errIdent := ids["err"]; errIdent {
+			return true
+		}
+	}
+	if hasIdent(ids, "panic") && isErrorPresent(tok, ids) {
 		return true
 	}
-	hasExcept := false
-	hasPass := false
-	for _, ln := range lines {
-		s := strings.TrimSpace(ln)
-		if strings.HasPrefix(s, "except") {
-			hasExcept = true
-		}
-		if s == "pass" || strings.HasPrefix(s, "pass ") {
-			hasPass = true
-		}
-		if strings.Contains(s, "catch") && (strings.Contains(s, "{}") || strings.HasSuffix(s, "{")) {
-			if strings.Contains(blob, "catch") && strings.Contains(blob, "{}") {
-				return true
-			}
-		}
-	}
-	return hasExcept && hasPass
+	return false
 }
 
-func isErrorPresent(lines []string, blob string) bool {
-	needles := []string{
-		"err != nil", "if err", ", err :=", ", err =", "err error",
-		"Result<", "except", "catch (", "catch(", "errno", "try:", "raise ",
+func isErrorPresent(tok tslang.SourceTokens, ids map[string]struct{}) bool {
+	if hasKind(tok,
+		"except_clause", "except", "catch_clause", "catch",
+		"try_statement", "try", "raise_statement", "raise",
+	) {
+		return true
 	}
-	return containsAny(lines, needles) || strings.Contains(blob, "Result<")
+	if hasIdent(ids, "err", "errno", "Result", "error") {
+		return true
+	}
+	return false
 }
 
-func decideAPI(mlang model.Language, all, neu []string, symbols []tslang.Symbol) ClassDecision {
-	if hasExportedSignature(mlang, all) {
+func securitySignal(lang model.Language, tok tslang.SourceTokens, ids map[string]struct{}) bool {
+	if hasIdent(ids, "eval", "pickle", "subprocess", "InsecureSkipVerify") {
+		return true
+	}
+	if hasIdent(ids, "system") {
+		return true
+	}
+	if _, yaml := ids["yaml"]; yaml {
+		if _, load := ids["load"]; load {
+			return true
+		}
+	}
+	if _, execIdent := ids["exec"]; execIdent {
+		if lang == model.LangPython || hasIdent(ids, "Command") {
+			return true
+		}
+	}
+	if _, q := ids["Query"]; q && strings.Contains(tok.CodeView, "+") {
+		return true
+	}
+	if hasIdent(ids, "api_key", "password", "secret", "Password", "Secret") {
+		return true
+	}
+	return false
+}
+
+func decideAPI(mlang model.Language, neu, old tslang.SourceTokens, symbols []tslang.Symbol) ClassDecision {
+	if hasExportedSignature(mlang, neu) || hasExportedSignature(mlang, old) {
 		return selectClass(rules.ClassAPIContract, ReasonExportedSig)
 	}
 	if exportedBodyChange(mlang, neu, symbols) {
@@ -189,53 +288,71 @@ func decideAPI(mlang model.Language, all, neu []string, symbols []tslang.Symbol)
 	return rejectClass(rules.ClassAPIContract, ReasonNoAPI)
 }
 
-func hasExportedSignature(lang model.Language, lines []string) bool {
-	for _, ln := range lines {
-		s := strings.TrimSpace(ln)
-		switch lang {
-		case model.LangGo:
-			if goExportedSig(s) {
+func hasExportedSignature(lang model.Language, tok tslang.SourceTokens) bool {
+	for _, tag := range tok.FieldTags {
+		if strings.Contains(tag, "json:") || strings.Contains(tag, "yaml:") {
+			return true
+		}
+	}
+	switch lang {
+	case model.LangGo:
+		for _, name := range append(append([]string{}, tok.FuncNames...), tok.TypeNames...) {
+			if exportedIdent(name) {
 				return true
-			}
-		case model.LangRust:
-			if strings.HasPrefix(s, "pub fn ") || strings.HasPrefix(s, "pub struct ") ||
-				strings.HasPrefix(s, "pub enum ") || strings.HasPrefix(s, "pub type ") {
-				return true
-			}
-		case model.LangPython:
-			if strings.HasPrefix(s, "def ") {
-				name := strings.TrimSpace(strings.TrimPrefix(s, "def "))
-				if name != "" && !strings.HasPrefix(name, "_") {
-					r, _ := utf8.DecodeRuneInString(name)
-					if unicode.IsLetter(r) {
-						return true
-					}
-				}
 			}
 		}
-		if strings.Contains(s, "`json:") || strings.Contains(s, "`yaml:") {
+	case model.LangRust:
+		return tok.HasPub
+	case model.LangPython:
+		return pythonAPISignal(tok)
+	case model.LangC, model.LangCPP:
+		for _, name := range tok.TypeNames {
+			if name != "" && !strings.HasPrefix(name, "_") {
+				return true
+			}
+		}
+		if tok.NonStaticFunc {
+			return true
+		}
+		if lang == model.LangCPP && hasKind(tok, "virtual", "virtual_specifier", "override") {
 			return true
 		}
 	}
 	return false
 }
 
-func goExportedSig(s string) bool {
-	if strings.HasPrefix(s, "func ") {
-		rest := strings.TrimSpace(strings.TrimPrefix(s, "func "))
-		if strings.HasPrefix(rest, "(") {
-			idx := strings.Index(rest, ")")
-			if idx < 0 {
-				return false
-			}
-			rest = strings.TrimSpace(rest[idx+1:])
+func pythonAPISignal(tok tslang.SourceTokens) bool {
+	for _, name := range tok.TypeNames {
+		if name != "" && !strings.HasPrefix(name, "_") {
+			return true
 		}
-		return exportedIdent(rest)
 	}
-	if strings.HasPrefix(s, "type ") {
-		return exportedIdent(strings.TrimSpace(strings.TrimPrefix(s, "type ")))
+	return pythonPublicDecorator(tok.Decorators)
+}
+
+func pythonPublicDecorator(ds []string) bool {
+	surface := map[string]struct{}{
+		"route": {}, "endpoint": {}, "api_view": {},
 	}
-	return false
+	http := map[string]struct{}{
+		"get": {}, "post": {}, "put": {}, "patch": {}, "delete": {}, "websocket": {},
+	}
+	host := map[string]struct{}{
+		"app": {}, "api": {}, "router": {}, "blueprint": {},
+	}
+	hasHost, hasHTTP := false, false
+	for _, d := range ds {
+		if _, ok := surface[d]; ok {
+			return true
+		}
+		if _, ok := http[d]; ok {
+			hasHTTP = true
+		}
+		if _, ok := host[d]; ok {
+			hasHost = true
+		}
+	}
+	return hasHost && hasHTTP
 }
 
 func exportedIdent(s string) bool {
@@ -246,11 +363,11 @@ func exportedIdent(s string) bool {
 	return unicode.IsUpper(r)
 }
 
-func exportedBodyChange(mlang model.Language, newLines []string, symbols []tslang.Symbol) bool {
+func exportedBodyChange(mlang model.Language, neu tslang.SourceTokens, symbols []tslang.Symbol) bool {
 	if len(symbols) == 0 {
 		return false
 	}
-	if hasExportedSignature(mlang, newLines) {
+	if hasExportedSignature(mlang, neu) {
 		return false
 	}
 	for _, s := range symbols {
@@ -276,143 +393,55 @@ func symbolExported(mlang model.Language, s tslang.Symbol) bool {
 	}
 }
 
-func decidePerformance(lines []string) ClassDecision {
-	batch := false
-	loop := false
-	lock := containsAny(lines, lockNeedles)
-	io := containsAny(lines, ioNeedles)
-	for _, ln := range lines {
-		l := strings.ToLower(ln)
-		if strings.Contains(l, "handlepacket") || strings.Contains(l, "processbatch") ||
-			strings.Contains(l, "packet") || strings.Contains(l, "batch") {
-			batch = true
-		}
-		if strings.HasPrefix(strings.TrimSpace(ln), "for ") || strings.Contains(ln, " for ") ||
-			strings.Contains(ln, "while ") || strings.Contains(ln, "loop {") {
-			loop = true
-		}
+func resourceSignal(lang model.Language, ids map[string]struct{}) bool {
+	if hasIdent(ids, "socket") {
+		return true
 	}
-	if batch {
+	if hasIdent(ids, "NewTicker") {
+		return true
+	}
+	if lang == model.LangPython && hasIdent(ids, "open") {
+		return true
+	}
+	if hasIdent(ids, "os") && hasIdent(ids, "Open", "Create", "OpenFile") {
+		return true
+	}
+	if hasIdent(ids, "net") && hasIdent(ids, "Listen", "Dial") {
+		return true
+	}
+	if hasIdent(ids, "sql") && hasIdent(ids, "Open") {
+		return true
+	}
+	return false
+}
+
+func decidePerformance(tok tslang.SourceTokens, ids map[string]struct{}) ClassDecision {
+	if hasIdent(ids, "HandlePacket", "ProcessBatch", "packet", "batch") {
 		return selectClass(rules.ClassPerformance, ReasonPerformanceBatch)
 	}
-	if lock && io {
+	if lockIO(ids) {
 		return selectClass(rules.ClassPerformance, ReasonPerformanceLockIO)
 	}
-	if loop {
+	if hasKind(tok,
+		"for_statement", "while_statement", "do_statement",
+		"for_expression", "while_expression", "loop_expression",
+		"for", "while", "loop",
+	) {
 		return selectClass(rules.ClassPerformance, ReasonPerformanceLoop)
 	}
 	return rejectClass(rules.ClassPerformance, ReasonNoPerformance)
 }
 
-var concurrencyNeedles = []string{
-	"Mutex", "RWMutex", "WaitGroup", "sync.", "atomic.", "make(chan", "chan ",
-	"go ", "pthread_", "std::thread", "std::mutex", "std::async", "thread::spawn",
-	"Arc<", "RwLock", "Mutex::", "threading", "asyncio", "multiprocessing",
-	"concurrent.futures", "errgroup", "RLock()", "Lock()", "Unlock()", "spawn(",
-}
-
-func memoryNeedles(lang model.Language) []string {
-	switch lang {
-	case model.LangGo:
-		return []string{"unsafe.", "SliceHeader", "StringHeader", "uintptr("}
-	case model.LangRust:
-		return []string{"unsafe", "transmute", "as *", "MaybeUninit"}
-	case model.LangCPP:
-		return []string{
-			"malloc", "calloc", "realloc", "free(", "memcpy", "strcpy",
-			"new ", "delete ", "unique_ptr", "shared_ptr", "string_view",
-			"make_unique", "make_shared",
-		}
-	default:
-		return []string{"malloc", "calloc", "realloc", "free(", "memcpy", "strcpy", "sprintf"}
+func lockIO(ids map[string]struct{}) bool {
+	lock := hasIdent(ids,
+		"Lock", "Unlock", "RLock", "RUnlock", "Mutex", "RWMutex",
+		"lock_guard", "pthread_mutex_lock", "pthread_mutex_unlock",
+	)
+	if !lock {
+		return false
 	}
-}
-
-var securityNeedles = []string{
-	"eval(", "exec(", "pickle", "yaml.load", "subprocess", "os.system",
-	"InsecureSkipVerify", "os.system", "system(", "api_key", "password =",
-	"secret =", "Password =",
-}
-
-var resourceNeedles = []string{
-	"os.Open", "os.Create", "os.OpenFile", "net.Listen", "net.Dial",
-	"sql.Open", "time.NewTicker", "socket(", "open(",
-}
-
-var lockNeedles = []string{
-	"Lock()", "Unlock()", "Mutex", "lock_guard", "pthread_mutex", "RLock()",
-}
-
-var ioNeedles = []string{
-	"http.Get", "http.Post", "http.Do", "ReadFile", "WriteFile",
-	"os.Read", "os.Write", ".Read(", ".Write(", "Query(", "sql.",
-}
-
-func containsAny(lines []string, needles []string) bool {
-	for _, ln := range lines {
-		for _, n := range needles {
-			if n == "go " {
-				if goStmt(ln) {
-					return true
-				}
-				continue
-			}
-			if n == "open(" {
-				continue
-			}
-			if strings.Contains(ln, n) {
-				return true
-			}
-		}
-	}
-	for _, n := range needles {
-		if n == "open(" && pythonOpen(lines) {
-			return true
-		}
-	}
-	return false
-}
-
-func goStmt(ln string) bool {
-	s := strings.TrimSpace(ln)
-	if strings.HasPrefix(s, "go ") {
-		return true
-	}
-	return strings.Contains(ln, " go ")
-}
-
-func pythonOpen(lines []string) bool {
-	for _, ln := range lines {
-		if strings.Contains(ln, "fopen") {
-			continue
-		}
-		if strings.Contains(ln, "os.Open") {
-			continue
-		}
-		s := strings.TrimSpace(ln)
-		if strings.Contains(s, "open(") {
-			return true
-		}
-	}
-	return false
-}
-
-func viewLines(lang model.Language, h model.Hunk, includeRemoved bool) []string {
-	var out []string
-	for _, ln := range h.Lines {
-		if !includeRemoved && ln.Kind == model.LineRemoved {
-			continue
-		}
-		if isFullLineComment(lang, ln.Text) {
-			continue
-		}
-		stripped := stripTrailingComment(lang, ln.Text)
-		if strings.TrimSpace(stripped) == "" {
-			continue
-		}
-		out = append(out, stripped)
-	}
-	return out
+	return hasIdent(ids, "http", "ReadFile", "WriteFile", "Query") ||
+		(hasIdent(ids, "sql") && hasIdent(ids, "Query", "Exec"))
 }
 
 func hasNonCommentChange(lang model.Language, h model.Hunk) bool {
@@ -423,7 +452,7 @@ func hasNonCommentChange(lang model.Language, h model.Hunk) bool {
 		if isFullLineComment(lang, ln.Text) {
 			continue
 		}
-		if strings.TrimSpace(stripTrailingComment(lang, ln.Text)) == "" {
+		if strings.TrimSpace(ln.Text) == "" {
 			continue
 		}
 		return true
@@ -439,24 +468,16 @@ func isFullLineComment(lang model.Language, text string) bool {
 	if lang == model.LangPython {
 		return strings.HasPrefix(s, "#")
 	}
-	if strings.HasPrefix(s, "//") || strings.HasPrefix(s, "/*") {
+	if strings.HasPrefix(s, "//") {
 		return true
 	}
-	if strings.HasPrefix(s, "* ") || strings.HasPrefix(s, "*/") {
+	if !strings.HasPrefix(s, "/*") {
+		return false
+	}
+	rest := s[2:]
+	i := strings.Index(rest, "*/")
+	if i < 0 {
 		return true
 	}
-	return false
-}
-
-func stripTrailingComment(lang model.Language, text string) string {
-	if lang == model.LangPython {
-		if i := strings.Index(text, "#"); i >= 0 {
-			return text[:i]
-		}
-		return text
-	}
-	if i := strings.Index(text, "//"); i >= 0 {
-		return text[:i]
-	}
-	return text
+	return strings.TrimSpace(rest[i+2:]) == ""
 }

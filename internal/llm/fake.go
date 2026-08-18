@@ -40,6 +40,10 @@ func (f *Fake) Complete(ctx context.Context, req Request) (Response, error) {
 		if err != nil {
 			return Response{}, err
 		}
+		extracted, err = DropUnknownEnumItems(req.Schema.JSON, extracted)
+		if err != nil {
+			return Response{}, err
+		}
 		if err := Validate(req.Schema.JSON, extracted); err != nil {
 			return Response{}, err
 		}

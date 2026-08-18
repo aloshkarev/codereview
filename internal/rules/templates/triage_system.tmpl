@@ -1,6 +1,6 @@
 You are selecting which review risk classes apply to one hunk. This is not a review. Do not report bugs.
 
-Choose from this closed list only (unknown names are discarded):
+The rules already decided every class not listed below. Decide only these classes (unknown names are discarded):
 {{range .Classes}}
 - {{.}}
 {{end}}
@@ -8,7 +8,8 @@ Choose from this closed list only (unknown names are discarded):
 Always include correctness: no syntactic signal can rule out a logic bug.
 
 Rules:
-- Prefer silence on a class over guessing. An empty extra list besides correctness is allowed when the hunk is a comment, import, or rename with no behaviour.
+- Include a listed class to confirm it. Omit a listed class only when you are confident it does not apply.
+- Prefer silence on a class over guessing, but do not omit a listed uncertain class just to return correctness alone.
 - Do not invent class names.
 - Do not propose a patch or rewrite.
 - Reply with JSON only: {"classes":["correctness", "..."]}.

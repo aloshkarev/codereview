@@ -21,11 +21,11 @@ func addedHunk(lines ...string) model.Hunk {
 }
 
 func eval(lang model.Language, lines ...string) []ClassDecision {
-	return Evaluate(RuleInput{
+	return Evaluate(attachTokens(RuleInput{
 		Language: lang,
 		Path:     "file" + ext(lang),
 		Hunk:     addedHunk(lines...),
-	})
+	}))
 }
 
 func ext(lang model.Language) string {
@@ -187,12 +187,12 @@ func TestAPIContractUncertainOnExportedBodyWithCallers(t *testing.T) {
 		EndLine:   1,
 		Signature: "func Public() int",
 	}}
-	ds := Evaluate(RuleInput{
+	ds := Evaluate(attachTokens(RuleInput{
 		Language: model.LangGo,
 		Path:     "api.go",
 		Hunk:     h,
 		Symbols:  syms,
-	})
+	}))
 	assertClass(t, ds, rules.ClassAPIContract, StatusUncertain, ReasonExportedBody)
 }
 
@@ -228,13 +228,184 @@ func TestLinterFindingsDoNotAddClasses(t *testing.T) {
 		Title:    "this value of err is never used",
 		Origin:   model.OriginAnalyzer,
 	}}
-	ds := Evaluate(RuleInput{
+	ds := Evaluate(attachTokens(RuleInput{
 		Language: model.LangGo,
 		Path:     "clean.go",
 		Hunk:     h,
 		Findings: findings,
-	})
+	}))
 	assertClass(t, ds, rules.ClassErrorHandling, StatusReject, ReasonNoError)
 	assertClass(t, ds, rules.ClassCorrectness, StatusSelect, ReasonAlwaysCorrectness)
 	assertClass(t, ds, rules.ClassConcurrency, StatusReject, ReasonNoConcurrency)
+}
+
+func TestCommentOnlyRejectsWithCommentOnlyReason(t *testing.T) {
+	ds := eval(model.LangGo, "// just a comment")
+	assertClass(t, ds, rules.ClassCorrectness, StatusReject, ReasonCommentOnly)
+	assertClass(t, ds, rules.ClassConcurrency, StatusReject, ReasonNoConcurrency)
+}
+
+func TestPythonDefHelperDoesNotSelectAPI(t *testing.T) {
+	ds := eval(model.LangPython, "def helper(x):", "    return x")
+	assertClass(t, ds, rules.ClassAPIContract, StatusReject, ReasonNoAPI)
+	assertClass(t, ds, rules.ClassCorrectness, StatusSelect, ReasonAlwaysCorrectness)
+	ds = eval(model.LangPython, "def foo(x):", "    return x")
+	assertClass(t, ds, rules.ClassAPIContract, StatusReject, ReasonNoAPI)
+}
+
+func TestPythonClassAndRouteSelectAPI(t *testing.T) {
+	assertClass(t, eval(model.LangPython, "class Foo:", "    pass"),
+		rules.ClassAPIContract, StatusSelect, ReasonExportedSig)
+	assertClass(t, eval(model.LangPython, "class _Hidden:", "    pass"),
+		rules.ClassAPIContract, StatusReject, ReasonNoAPI)
+	assertClass(t, eval(model.LangPython, "@app.route(\"/x\")", "def foo():", "    return 1"),
+		rules.ClassAPIContract, StatusSelect, ReasonExportedSig)
+}
+
+func TestCAndCPPSignaturesSelectAPI(t *testing.T) {
+	assertClass(t, eval(model.LangC, "int process(int n) { return n+1; }"),
+		rules.ClassAPIContract, StatusSelect, ReasonExportedSig)
+	assertClass(t, eval(model.LangC, "static int hidden(int n) { return n; }"),
+		rules.ClassAPIContract, StatusReject, ReasonNoAPI)
+	assertClass(t, eval(model.LangCPP, "class Widget { public: void run(); };"),
+		rules.ClassAPIContract, StatusSelect, ReasonExportedSig)
+}
+
+func TestMallocNotDroppedByBlockCommentOrStarDeref(t *testing.T) {
+	assertClass(t, eval(model.LangC, "/* old */ p = malloc(n);"),
+		rules.ClassMemory, StatusSelect, ReasonMemory)
+	assertClass(t, eval(model.LangC, "* p = malloc(n);"),
+		rules.ClassMemory, StatusSelect, ReasonMemory)
+}
+
+func TestSameLineExceptPassIsSwallow(t *testing.T) {
+	assertClass(t, eval(model.LangPython, "except: pass"),
+		rules.ClassErrorHandling, StatusSelect, ReasonErrorSwallow)
+	assertClass(t, eval(model.LangPython, "except Exception: pass"),
+		rules.ClassErrorHandling, StatusSelect, ReasonErrorSwallow)
+}
+
+func TestSymbolNamesORedIntoIdentifierSet(t *testing.T) {
+	ds := Evaluate(attachTokens(RuleInput{
+		Language: model.LangGo,
+		Path:     "x.go",
+		Hunk:     addedHunk("x := 1"),
+		Symbols:  []lang.Symbol{{Name: "Mutex", Kind: lang.SymbolType}},
+	}))
+	assertClass(t, ds, rules.ClassConcurrency, StatusSelect, ReasonConcurrency)
+}
+
+func TestSubstringTrapsDoNotFire(t *testing.T) {
+	assertClass(t, eval(model.LangGo, "repacket(buf)"),
+		rules.ClassPerformance, StatusReject, ReasonNoPerformance)
+	assertClass(t, eval(model.LangGo, "var batched int"),
+		rules.ClassPerformance, StatusReject, ReasonNoPerformance)
+	assertClass(t, eval(model.LangC, "filesystem(root);"),
+		rules.ClassSecurity, StatusReject, ReasonNoSecurity)
+	assertClass(t, eval(model.LangPython, "popen(cmd)"),
+		rules.ClassResource, StatusReject, ReasonNoResource)
+	assertClass(t, eval(model.LangPython, "yaml.loader"),
+		rules.ClassSecurity, StatusReject, ReasonNoSecurity)
+	assertClass(t, eval(model.LangPython, "from unpickle import x"),
+		rules.ClassSecurity, StatusReject, ReasonNoSecurity)
+	assertClass(t, eval(model.LangGo, "meanwhile := true"),
+		rules.ClassPerformance, StatusReject, ReasonNoPerformance)
+	assertClass(t, eval(model.LangGo, "_ = counter"),
+		rules.ClassErrorHandling, StatusReject, ReasonNoError)
+	assertClass(t, eval(model.LangGo, `panic("boom")`),
+		rules.ClassErrorHandling, StatusReject, ReasonNoError)
+}
+
+func TestGoNewIsNotMemoryAndExecCommandIsSecurity(t *testing.T) {
+	assertClass(t, eval(model.LangGo, "p := new(Widget)"),
+		rules.ClassMemory, StatusReject, ReasonNoMemory)
+	assertClass(t, eval(model.LangGo, `exec.Command("ls")`),
+		rules.ClassSecurity, StatusSelect, ReasonSecurity)
+	assertClass(t, eval(model.LangGo, `db.Query("id="+id)`),
+		rules.ClassSecurity, StatusSelect, ReasonSecurity)
+}
+
+func TestUnlockIsConcurrencyAsWholeIdentifier(t *testing.T) {
+	assertClass(t, eval(model.LangGo, "mu.Unlock()"),
+		rules.ClassConcurrency, StatusSelect, ReasonConcurrency)
+}
+
+func TestSignalsDoNotFireFromCommentsStringsOrDocstrings(t *testing.T) {
+	type sample struct {
+		lang   model.Language
+		assign string
+		token  string
+		class  rules.RiskClass
+	}
+	samples := []sample{
+		{model.LangGo, "x := 1", "Mutex", rules.ClassConcurrency},
+		{model.LangGo, "x := 1", "malloc", rules.ClassMemory},
+		{model.LangGo, "x := 1", "eval", rules.ClassSecurity},
+		{model.LangGo, "x := 1", "packet", rules.ClassPerformance},
+		{model.LangGo, "x := 1", "Open", rules.ClassResource},
+		{model.LangGo, "x := 1", "err", rules.ClassErrorHandling},
+		{model.LangGo, "x := 1", "Public", rules.ClassAPIContract},
+		{model.LangPython, "x = 1", "threading", rules.ClassConcurrency},
+		{model.LangPython, "x = 1", "eval", rules.ClassSecurity},
+		{model.LangPython, "x = 1", "packet", rules.ClassPerformance},
+		{model.LangPython, "x = 1", "open", rules.ClassResource},
+		{model.LangPython, "x = 1", "except", rules.ClassErrorHandling},
+		{model.LangPython, "x = 1", "Foo", rules.ClassAPIContract},
+		{model.LangC, "int x = 1;", "pthread_mutex_lock", rules.ClassConcurrency},
+		{model.LangC, "int x = 1;", "malloc", rules.ClassMemory},
+		{model.LangC, "int x = 1;", "system", rules.ClassSecurity},
+		{model.LangC, "int x = 1;", "packet", rules.ClassPerformance},
+		{model.LangC, "int x = 1;", "socket", rules.ClassResource},
+		{model.LangC, "int x = 1;", "errno", rules.ClassErrorHandling},
+		{model.LangC, "int x = 1;", "process", rules.ClassAPIContract},
+		{model.LangCPP, "int x = 1;", "thread", rules.ClassConcurrency},
+		{model.LangCPP, "int x = 1;", "malloc", rules.ClassMemory},
+		{model.LangCPP, "int x = 1;", "system", rules.ClassSecurity},
+		{model.LangCPP, "int x = 1;", "packet", rules.ClassPerformance},
+		{model.LangCPP, "int x = 1;", "socket", rules.ClassResource},
+		{model.LangCPP, "int x = 1;", "errno", rules.ClassErrorHandling},
+		{model.LangCPP, "int x = 1;", "Widget", rules.ClassAPIContract},
+		{model.LangRust, "let x = 1;", "Mutex", rules.ClassConcurrency},
+		{model.LangRust, "let x = 1;", "transmute", rules.ClassMemory},
+		{model.LangRust, "let x = 1;", "eval", rules.ClassSecurity},
+		{model.LangRust, "let x = 1;", "packet", rules.ClassPerformance},
+		{model.LangRust, "let x = 1;", "socket", rules.ClassResource},
+		{model.LangRust, "let x = 1;", "unwrap", rules.ClassErrorHandling},
+		{model.LangRust, "let x = 1;", "open_session", rules.ClassAPIContract},
+	}
+	for _, tc := range samples {
+		locations := commentLocations(tc.lang, tc.assign, tc.token)
+		for loc, lines := range locations {
+			ds := eval(tc.lang, lines...)
+			d := mustDecision(t, ds, tc.class)
+			if d.Selected || d.Status == StatusUncertain {
+				t.Errorf("%s %s token %q only in %s: status=%s reason=%s want reject",
+					tc.lang, tc.class, tc.token, loc, d.Status, d.Reason)
+			}
+			assertClass(t, ds, rules.ClassCorrectness, StatusSelect, ReasonAlwaysCorrectness)
+		}
+	}
+}
+
+func commentLocations(lang model.Language, assign, token string) map[string][]string {
+	out := map[string][]string{}
+	switch lang {
+	case model.LangPython:
+		out["full-line"] = []string{"# " + token, assign}
+		out["trailing"] = []string{assign + " # " + token}
+		out["string"] = []string{`s = "` + token + `"`, assign}
+		out["docstring"] = []string{`"""` + token + `"""`, assign}
+	default:
+		out["full-line"] = []string{"// " + token, assign}
+		out["trailing"] = []string{assign + " // " + token}
+		out["inline-block"] = []string{assign + " /* " + token + " */"}
+		out["string"] = []string{`s := "` + token + `"`, assign}
+		if lang == model.LangC || lang == model.LangCPP {
+			out["string"] = []string{`const char *s = "` + token + `";`, assign}
+		}
+		if lang == model.LangRust {
+			out["string"] = []string{`let s = "` + token + `";`, assign}
+		}
+	}
+	return out
 }

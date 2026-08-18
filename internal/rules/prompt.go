@@ -213,10 +213,13 @@ func sortedKV(m map[string]string) []kv {
 }
 
 // TriageInput is the hunk plus language for the triage template.
+// Considered, when non-empty, is the uncertain class set the model may
+// decide; the closed enum on the schema is unchanged.
 type TriageInput struct {
-	Path     string
-	Language model.Language
-	Hunk     string
+	Path       string
+	Language   model.Language
+	Hunk       string
+	Considered []string
 }
 
 type triageView struct {
@@ -226,20 +229,36 @@ type triageView struct {
 	Classes  []string
 }
 
+func triageClassList(considered []string) []string {
+	if len(considered) == 0 {
+		out := make([]string, 0, 8)
+		for _, c := range AllRiskClasses() {
+			out = append(out, string(c))
+		}
+		return out
+	}
+	seen := map[string]struct{}{string(ClassCorrectness): {}}
+	out := []string{string(ClassCorrectness)}
+	for _, c := range considered {
+		if _, ok := seen[c]; ok {
+			continue
+		}
+		seen[c] = struct{}{}
+		out = append(out, c)
+	}
+	return out
+}
+
 // RenderTriage lists the closed taxonomy and asks the model to select classes.
 func (r *Registry) RenderTriage(in TriageInput) (Prompt, error) {
 	if r == nil {
 		return Prompt{}, fmt.Errorf("rules: nil registry")
 	}
-	classes := make([]string, 0, 8)
-	for _, c := range AllRiskClasses() {
-		classes = append(classes, string(c))
-	}
 	view := triageView{
 		Path:     in.Path,
 		Language: string(in.Language),
 		Hunk:     in.Hunk,
-		Classes:  classes,
+		Classes:  triageClassList(in.Considered),
 	}
 	sys, err := execTemplate(r.triageSys, view)
 	if err != nil {

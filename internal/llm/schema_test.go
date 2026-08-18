@@ -205,3 +205,23 @@ func TestPrepareSchemaSetsAdditionalPropertiesFalse(t *testing.T) {
 		t.Errorf("inner additionalProperties = %#v, want false", inner["additionalProperties"])
 	}
 }
+
+func TestDropUnknownEnumItemsKeepsValidClasses(t *testing.T) {
+	schema := json.RawMessage(`{"type":"object","properties":{"classes":{"type":"array","items":{"type":"string","enum":["correctness","error_handling"]}}},"required":["classes"]}`)
+	got, err := DropUnknownEnumItems(schema, json.RawMessage(`{"classes":["correctness","error_handling","not_a_class"]}`))
+	if err != nil {
+		t.Fatalf("DropUnknownEnumItems: %v", err)
+	}
+	if err := Validate(schema, got); err != nil {
+		t.Fatalf("Validate after drop: %v", err)
+	}
+	var out struct {
+		Classes []string `json:"classes"`
+	}
+	if err := json.Unmarshal(got, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(out.Classes) != 2 || out.Classes[0] != "correctness" || out.Classes[1] != "error_handling" {
+		t.Fatalf("classes = %#v, want correctness,error_handling", out.Classes)
+	}
+}

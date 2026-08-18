@@ -270,6 +270,30 @@ func TestRenderTriageListsEveryRiskClass(t *testing.T) {
 	}
 }
 
+func TestRenderTriageConsideredListsOnlyThoseClasses(t *testing.T) {
+	reg := mustLoad(t)
+	got, err := reg.RenderTriage(TriageInput{
+		Path:       "err.go",
+		Language:   model.LangGo,
+		Hunk:       "if err != nil { return err }",
+		Considered: []string{"error_handling"},
+	})
+	if err != nil {
+		t.Fatalf("RenderTriage: %v", err)
+	}
+	if !strings.Contains(got.System, "error_handling") {
+		t.Errorf("system prompt missing considered class:\n%s", got.System)
+	}
+	if !strings.Contains(got.System, "correctness") {
+		t.Errorf("system prompt missing correctness:\n%s", got.System)
+	}
+	for _, extra := range []string{"security", "concurrency", "memory", "resource", "performance", "api_contract"} {
+		if strings.Contains(got.System, "- "+extra) {
+			t.Errorf("system prompt listed decided class %s:\n%s", extra, got.System)
+		}
+	}
+}
+
 func TestRenderGoldens(t *testing.T) {
 	reg := mustLoad(t)
 	cases := []struct {

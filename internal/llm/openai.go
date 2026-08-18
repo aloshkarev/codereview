@@ -116,6 +116,12 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 			c.log.Debug("llm extract failed", "err", err.Error(), "excerpt", capString(c.redact(text), debugBodyCap))
 			continue
 		}
+		extracted, err = DropUnknownEnumItems(req.Schema.JSON, extracted)
+		if err != nil {
+			lastErr = err
+			c.log.Debug("llm schema invalid", "err", err.Error(), "excerpt", capString(c.redact(string(extracted)), debugBodyCap))
+			continue
+		}
 		if err := Validate(req.Schema.JSON, extracted); err != nil {
 			lastErr = err
 			c.log.Debug("llm schema invalid", "err", err.Error(), "excerpt", capString(c.redact(string(extracted)), debugBodyCap))

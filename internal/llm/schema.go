@@ -19,6 +19,70 @@ func Validate(schema, instance json.RawMessage) error {
 	return validateValue("$", sch, inst)
 }
 
+// DropUnknownEnumItems removes array values that are not in the schema
+// enum for that array's items, then re-encodes the instance. A single
+// unknown name in an otherwise valid classes array must not fail the
+// whole object.
+func DropUnknownEnumItems(schema, instance json.RawMessage) (json.RawMessage, error) {
+	var sch any
+	if err := json.Unmarshal(schema, &sch); err != nil {
+		return nil, fmt.Errorf("llm: schema: %w", err)
+	}
+	var inst any
+	if err := json.Unmarshal(instance, &inst); err != nil {
+		return nil, fmt.Errorf("llm: parse instance: %w", err)
+	}
+	dropped := dropUnknownEnums(sch, inst)
+	out, err := json.Marshal(dropped)
+	if err != nil {
+		return nil, fmt.Errorf("llm: reencode: %w", err)
+	}
+	return out, nil
+}
+
+func dropUnknownEnums(schema, inst any) any {
+	sch, ok := schema.(map[string]any)
+	if !ok {
+		return inst
+	}
+	switch inst := inst.(type) {
+	case []any:
+		items, hasItems := sch["items"]
+		itemSch, _ := items.(map[string]any)
+		enum, hasEnum := itemSch["enum"].([]any)
+		if hasItems && hasEnum {
+			filtered := make([]any, 0, len(inst))
+			for _, v := range inst {
+				if enumContains(enum, v) {
+					filtered = append(filtered, dropUnknownEnums(items, v))
+				}
+			}
+			return filtered
+		}
+		if hasItems {
+			out := make([]any, 0, len(inst))
+			for _, v := range inst {
+				out = append(out, dropUnknownEnums(items, v))
+			}
+			return out
+		}
+		return inst
+	case map[string]any:
+		props, _ := sch["properties"].(map[string]any)
+		out := make(map[string]any, len(inst))
+		for k, v := range inst {
+			if sub, ok := props[k]; ok {
+				out[k] = dropUnknownEnums(sub, v)
+			} else {
+				out[k] = v
+			}
+		}
+		return out
+	default:
+		return inst
+	}
+}
+
 func PrepareSchema(in json.RawMessage) (json.RawMessage, error) {
 	var v any
 	if err := json.Unmarshal(in, &v); err != nil {
