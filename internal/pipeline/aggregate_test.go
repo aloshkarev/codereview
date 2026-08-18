@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"strings"
@@ -123,6 +124,22 @@ func TestRankEachTieBreakInIsolation(t *testing.T) {
 			want: []string{"rule-a-title", "rule-z-title"},
 		},
 		{
+			name: "title ascending at equal rule id",
+			in: []model.Finding{
+				func() model.Finding {
+					f := rankFinding("same-rule", "a.go", "title-z", model.SeverityMajor, 0.8, 4, model.OriginLLM)
+					f.Fingerprint = "same"
+					return f
+				}(),
+				func() model.Finding {
+					f := rankFinding("same-rule", "a.go", "title-a", model.SeverityMajor, 0.8, 4, model.OriginLLM)
+					f.Fingerprint = "same"
+					return f
+				}(),
+			},
+			want: []string{"title-a", "title-z"},
+		},
+		{
 			name: "analyzer and llm share one list; blocker llm beats major analyzer",
 			in: []model.Finding{
 				rankFinding("an", "a.go", "analyzer-major", model.SeverityMajor, 0.99, 1, model.OriginAnalyzer),
@@ -142,17 +159,58 @@ func TestRankEachTieBreakInIsolation(t *testing.T) {
 }
 
 func TestRankDoesNotShuffleEqualItemsAcrossCalls(t *testing.T) {
-	in := []model.Finding{
-		rankFinding("r2", "b.go", "b", model.SeverityMinor, 0.7, 2, model.OriginAnalyzer),
-		rankFinding("r1", "a.go", "a", model.SeverityBlocker, 0.6, 1, model.OriginLLM),
-		rankFinding("r3", "a.go", "c", model.SeverityBlocker, 0.6, 8, model.OriginLLM),
+	// Identical through Title and Origin; Description is the final tie-break.
+	tied := func(desc string) model.Finding {
+		f := rankFinding("same-rule", "a.go", "same-title", model.SeverityMajor, 0.8, 4, model.OriginLLM)
+		f.Fingerprint = "same-fp"
+		f.Description = desc
+		return f
 	}
-	blast := map[string]int{"a.go": 3, "b.go": 9}
-	first := titlesOf(Rank(append([]model.Finding(nil), in...), blast))
+	in := []model.Finding{
+		tied("zeta description"),
+		rankFinding("other", "b.go", "other", model.SeverityMinor, 0.5, 1, model.OriginAnalyzer),
+		tied("alpha description"),
+	}
+	ids := func(findings []model.Finding) []string {
+		out := make([]string, len(findings))
+		for i, f := range findings {
+			if f.Title == "same-title" {
+				out[i] = f.Description
+			} else {
+				out[i] = f.Title
+			}
+		}
+		return out
+	}
+	rankIDs := func(src []model.Finding) []string {
+		return ids(Rank(append([]model.Finding(nil), src...), nil))
+	}
+	want := []string{"alpha description", "zeta description", "other"}
+	if got := rankIDs(in); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("Rank ids = %v, want %v (Description ascending on a full key tie)", got, want)
+	}
 	reversed := []model.Finding{in[2], in[1], in[0]}
-	second := titlesOf(Rank(reversed, blast))
-	if strings.Join(first, ",") != strings.Join(second, ",") {
-		t.Fatalf("Rank not deterministic: %v vs %v", first, second)
+	if got := rankIDs(reversed); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("reversed input Rank ids = %v, want %v", got, want)
+	}
+	rng := rand.New(rand.NewPCG(11, 17))
+	for i := 0; i < 8; i++ {
+		shuffled := append([]model.Finding(nil), in...)
+		rng.Shuffle(len(shuffled), func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] })
+		if got := rankIDs(shuffled); strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("shuffle %d Rank ids = %v, want %v", i, got, want)
+		}
+	}
+
+	tiedOrigin := func(origin model.Origin) model.Finding {
+		f := rankFinding("same-rule", "a.go", "same-title", model.SeverityMajor, 0.8, 4, origin)
+		f.Fingerprint = "same-fp"
+		f.Description = "same description"
+		return f
+	}
+	origins := Rank([]model.Finding{tiedOrigin(model.OriginLLM), tiedOrigin(model.OriginAnalyzer)}, nil)
+	if origins[0].Origin != model.OriginAnalyzer || origins[1].Origin != model.OriginLLM {
+		t.Errorf("Origin tie-break = %s,%s; want analyzer,llm", origins[0].Origin, origins[1].Origin)
 	}
 }
 
@@ -338,21 +396,23 @@ func TestAggregateSummaryUsesTemplateAndRole(t *testing.T) {
 
 func TestAggregateSummaryLLMFailureUsesMarkedFallback(t *testing.T) {
 	review := aggregateReview()
-	client := llm.NewFake(nil)
-	a := rankFinding("r", "a.go", "kept", model.SeverityMajor, 0.8, 1, model.OriginLLM)
-	st := &State{
-		Change: &model.ChangeSet{Files: []model.FileChange{addedFile("a.go", 1)}},
-		LLM:    []model.Finding{a},
-		ReviewRun: &ReviewRun{
-			Records: []PassRecord{{Outcome: OutcomeOK, Ran: true}},
-		},
-	}
-	rep := runAggregate(t, client, review, st)
+	st := allFailState()
+	rep := runAggregate(t, llm.NewFake(nil), review, st)
 	if !rep.SummaryFallback {
 		t.Error("SummaryFallback = false, want true")
 	}
-	if !strings.Contains(rep.Summary, "1") {
-		t.Errorf("fallback summary %q must contain the retained count", rep.Summary)
+	sum := rep.Summary
+	if !strings.Contains(sum, "[deterministic fallback]") {
+		t.Errorf("fallback summary %q must be marked", sum)
+	}
+	if !strings.Contains(strings.ToLower(sum), "not a clean review") {
+		t.Errorf("fallback summary %q must carry the honesty prefix", sum)
+	}
+	if !strings.Contains(sum, "0 of 2") {
+		t.Errorf("fallback summary %q must carry C-of-M counts", sum)
+	}
+	if !strings.Contains(sum, "degraded: true") || !strings.Contains(sum, "incomplete: true") {
+		t.Errorf("fallback summary %q must include degraded/incomplete stats", sum)
 	}
 	if !notesContain(st.Notes, "fallback") {
 		t.Errorf("notes %v must mark the deterministic fallback", st.Notes)
@@ -402,8 +462,11 @@ func TestAggregateDegradedUpstreamReachesReportAndEveryRenderer(t *testing.T) {
 	if !bytes.Contains(sast, []byte(report.HonestyIncompleteRuleID)) {
 		t.Errorf("sast missing honesty vulnerability:\n%s", sast)
 	}
-	if bytes.Contains(sast, []byte(`"status": "failed"`)) {
-		t.Errorf("sast status failed would drop vulns in GitLab; got:\n%s", sast)
+	if !bytes.Contains(sast, []byte(`"status": "success"`)) {
+		t.Errorf("sast status must stay success so GitLab ingests; got:\n%s", sast)
+	}
+	if bytes.Contains(sast, []byte(`"status": "failed"`)) || bytes.Contains(sast, []byte(`"status": "failure"`)) {
+		t.Errorf("sast status failed/failure would drop vulns in GitLab; got:\n%s", sast)
 	}
 
 	sarif, err := report.SARIF(rep)
@@ -419,11 +482,8 @@ func TestAggregateAllFailCannotBeMistakenForClean(t *testing.T) {
 	review := aggregateReview()
 	st := allFailState()
 	rep := runAggregate(t, nil, review, st)
-	md := report.Markdown(rep)
-	cc, err := report.CodeClimate(rep)
-	if err != nil {
-		t.Fatalf("CodeClimate: %v", err)
-	}
+	md, cc, sast, sarif := renderAllArtifacts(t, rep)
+
 	if rep.ExceedsGate("critical") {
 		t.Error("ExceedsGate must stay findings-only; all-fail has no findings")
 	}
@@ -436,15 +496,65 @@ func TestAggregateAllFailCannotBeMistakenForClean(t *testing.T) {
 	if !rep.FailsCommitStatus(review.FailOn, true) {
 		t.Error("FailsCommitStatus(degraded=true) = false, want true")
 	}
-	if strings.Contains(md, "no findings\n") && !strings.Contains(strings.ToLower(md), "not a clean review") && !strings.Contains(md, "did not complete") {
-		t.Errorf("operator markdown looks clean:\n%s", md)
+
+	if !strings.Contains(md, "Incomplete review") {
+		t.Errorf("markdown missing Incomplete review banner:\n%s", md)
 	}
+	if !strings.Contains(strings.ToLower(md), "not a clean review") {
+		t.Errorf("markdown missing honesty phrase:\n%s", md)
+	}
+	if !strings.Contains(md, "did not complete") {
+		t.Errorf("markdown missing incomplete empty-findings line:\n%s", md)
+	}
+	if !strings.Contains(md, "0 of 2") {
+		t.Errorf("markdown missing C-of-M:\n%s", md)
+	}
+	if strings.Contains(md, "no findings\n") {
+		t.Errorf("markdown still has the clean empty-review line:\n%s", md)
+	}
+
 	var issues []map[string]any
 	if err := json.Unmarshal(cc, &issues); err != nil {
 		t.Fatalf("codeclimate json: %v", err)
 	}
 	if len(issues) == 0 {
 		t.Fatal("code climate empty array looks like a clean scan")
+	}
+	if !bytes.Contains(cc, []byte(report.HonestyIncompleteRuleID)) {
+		t.Errorf("code climate missing honesty issue:\n%s", cc)
+	}
+
+	var sastDoc map[string]any
+	if err := json.Unmarshal(sast, &sastDoc); err != nil {
+		t.Fatalf("sast json: %v\n%s", err, sast)
+	}
+	scan, _ := sastDoc["scan"].(map[string]any)
+	if scan["status"] != "success" {
+		t.Errorf("sast scan.status = %v, want success so GitLab ingests", scan["status"])
+	}
+	if !bytes.Contains(sast, []byte(report.HonestyIncompleteRuleID)) {
+		t.Errorf("sast missing honesty vulnerability:\n%s", sast)
+	}
+	msgs, _ := scan["messages"].([]any)
+	if len(msgs) == 0 {
+		t.Errorf("sast scan.messages empty; scan object looks healthy:\n%s", sast)
+	} else {
+		msg, _ := msgs[0].(map[string]any)
+		if msg["level"] != "warn" {
+			t.Errorf("sast scan.messages[0].level = %v, want warn", msg["level"])
+		}
+		val, _ := msg["value"].(string)
+		if !strings.Contains(strings.ToLower(val), "not a clean review") {
+			t.Errorf("sast scan.messages[0].value = %q, want honesty text", val)
+		}
+	}
+
+	if !bytes.Contains(sarif, []byte(`"ruleId": "`+report.HonestyIncompleteRuleID+`"`)) {
+		t.Errorf("sarif missing honesty ruleId:\n%s", sarif)
+	}
+
+	if n := countNotesContaining(st.Notes, "0 of 2 planned passes completed"); n != 1 {
+		t.Errorf("State.Notes duplicated upstream C-of-M (%d copies): %v", n, st.Notes)
 	}
 }
 
@@ -495,7 +605,14 @@ func TestAggregateOutputDeterministicUnderScrambledInput(t *testing.T) {
 		rankFinding("r3", "a.go", "a-minor", model.SeverityMinor, 0.99, 3, model.OriginLLM),
 		rankFinding("r4", "c.go", "c-info", model.SeverityInfo, 0.9, 1, model.OriginAnalyzer),
 	}
-	mk := func(in []model.Finding) []byte {
+	type dump struct {
+		state []byte
+		md    string
+		cc    []byte
+		sast  []byte
+		sarif []byte
+	}
+	mk := func(in []model.Finding) dump {
 		st := &State{
 			Change: &model.ChangeSet{Files: []model.FileChange{
 				addedFile("a.go", 1, 3),
@@ -505,7 +622,6 @@ func TestAggregateOutputDeterministicUnderScrambledInput(t *testing.T) {
 			LLM:      in,
 			Analyzer: nil,
 		}
-		// Disable the LLM so the summary is the deterministic fallback.
 		falseVal := false
 		review.Aggregate.SummaryLLM = &falseVal
 		rep := runAggregate(t, llm.NewFake(nil), review, st)
@@ -520,20 +636,35 @@ func TestAggregateOutputDeterministicUnderScrambledInput(t *testing.T) {
 		if err != nil {
 			t.Fatalf("marshal: %v", err)
 		}
-		return raw
+		md, cc, sast, sarif := renderAllArtifacts(t, rep)
+		return dump{state: raw, md: md, cc: cc, sast: sast, sarif: sarif}
+	}
+	equalDump := func(label string, a, b dump) {
+		t.Helper()
+		if !bytes.Equal(a.state, b.state) {
+			t.Fatalf("%s: ranked state drifted", label)
+		}
+		if a.md != b.md {
+			t.Fatalf("%s: markdown drifted", label)
+		}
+		if !bytes.Equal(a.cc, b.cc) {
+			t.Fatalf("%s: code climate drifted", label)
+		}
+		if !bytes.Equal(a.sast, b.sast) {
+			t.Fatalf("%s: sast drifted", label)
+		}
+		if !bytes.Equal(a.sarif, b.sarif) {
+			t.Fatalf("%s: sarif drifted", label)
+		}
 	}
 	base := mk(append([]model.Finding(nil), findings...))
 	rev := []model.Finding{findings[3], findings[2], findings[1], findings[0]}
-	if !bytes.Equal(base, mk(rev)) {
-		t.Fatal("reversed input produced a different report")
-	}
+	equalDump("reversed", base, mk(rev))
 	rng := rand.New(rand.NewPCG(1, 2))
 	for i := 0; i < 5; i++ {
 		shuffled := append([]model.Finding(nil), findings...)
 		rng.Shuffle(len(shuffled), func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] })
-		if !bytes.Equal(base, mk(shuffled)) {
-			t.Fatalf("shuffle %d produced a different report", i)
-		}
+		equalDump(fmt.Sprintf("shuffle %d", i), base, mk(shuffled))
 	}
 }
 
@@ -594,6 +725,60 @@ func TestAggregateMergesAnalyzerAndLLM(t *testing.T) {
 	}
 }
 
+func TestAggregateMarkdownTableFollowsRankNotPath(t *testing.T) {
+	review := aggregateReview()
+	high := rankFinding("hi", "z.go", "high-conf-major", model.SeverityMajor, 0.99, 1, model.OriginLLM)
+	low := rankFinding("lo", "a.go", "low-conf-major", model.SeverityMajor, 0.10, 1, model.OriginLLM)
+	st := &State{
+		Change: &model.ChangeSet{Files: []model.FileChange{
+			addedFile("a.go", 1),
+			addedFile("z.go", 1),
+		}},
+		LLM: []model.Finding{low, high},
+	}
+	rep := runAggregate(t, nil, review, st)
+	md := report.Markdown(rep)
+	hi := strings.Index(md, "high-conf-major")
+	lo := strings.Index(md, "low-conf-major")
+	if hi < 0 || lo < 0 || hi > lo {
+		t.Fatalf("markdown table must follow Rank (high-conf before low-conf), not path; got:\n%s", md)
+	}
+}
+
+func TestAggregateTriageDroppedIsVisibleButNotDegraded(t *testing.T) {
+	review := aggregateReview()
+	off := false
+	review.Aggregate.SummaryLLM = &off
+	st := &State{
+		Change: &model.ChangeSet{Files: []model.FileChange{addedFile("a.go", 1)}},
+		ReviewRun: &ReviewRun{
+			Records: []PassRecord{{Outcome: OutcomeDropped, Reason: "max_passes"}},
+			Dropped: []DroppedPass{{Reason: "max_passes"}},
+		},
+	}
+	rep := runAggregate(t, nil, review, st)
+	if rep.Degraded || rep.Incomplete || rep.GateFailed {
+		t.Errorf("max_passes drop Degraded=%v Incomplete=%v GateFailed=%v, want all false",
+			rep.Degraded, rep.Incomplete, rep.GateFailed)
+	}
+	if rep.TriageDropped != 1 {
+		t.Errorf("TriageDropped = %d, want 1", rep.TriageDropped)
+	}
+	if !notesContain(rep.Notes, "dropped by triage") {
+		t.Errorf("Report.Notes %v must mention triage drops", rep.Notes)
+	}
+	md := report.Markdown(rep)
+	if strings.Contains(md, "Incomplete review") {
+		t.Errorf("triage-only drop must not raise the incomplete banner:\n%s", md)
+	}
+	if !strings.Contains(md, "dropped by triage") {
+		t.Errorf("markdown is silent about triage drops:\n%s", md)
+	}
+	if !strings.Contains(rep.Summary, "triage_dropped: 1") {
+		t.Errorf("summary stats missing triage_dropped: %q", rep.Summary)
+	}
+}
+
 func allFailState() *State {
 	ref := HunkRef{FileIndex: 0, HunkIndex: 0, Path: "a.go", Language: model.LangGo}
 	note := "review: 0 of 2 planned passes completed (2 failed, 0 dropped)"
@@ -633,4 +818,35 @@ func notesContain(notes []string, sub string) bool {
 		}
 	}
 	return false
+}
+
+func countNotesContaining(notes []string, sub string) int {
+	n := 0
+	for _, s := range notes {
+		if strings.Contains(s, sub) {
+			n++
+		}
+	}
+	return n
+}
+
+func renderAllArtifacts(t *testing.T, rep *report.Report) (md string, cc, sast, sarif []byte) {
+	t.Helper()
+	md = report.Markdown(rep)
+	var err error
+	cc, err = report.CodeClimate(rep)
+	if err != nil {
+		t.Fatalf("CodeClimate: %v", err)
+	}
+	sastRep := *rep
+	sastRep.GeneratedAt = time.Date(2026, 8, 18, 12, 0, 0, 0, time.UTC)
+	sast, err = report.SAST(&sastRep, "15.2.1")
+	if err != nil {
+		t.Fatalf("SAST: %v", err)
+	}
+	sarif, err = report.SARIF(rep)
+	if err != nil {
+		t.Fatalf("SARIF: %v", err)
+	}
+	return md, cc, sast, sarif
 }

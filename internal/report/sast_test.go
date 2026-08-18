@@ -25,12 +25,18 @@ type decodedSAST struct {
 }
 
 type decodedScan struct {
-	Analyzer  decodedTool `json:"analyzer"`
-	Scanner   decodedTool `json:"scanner"`
-	Type      string      `json:"type"`
-	Status    string      `json:"status"`
-	StartTime string      `json:"start_time"`
-	EndTime   string      `json:"end_time"`
+	Analyzer  decodedTool          `json:"analyzer"`
+	Scanner   decodedTool          `json:"scanner"`
+	Type      string               `json:"type"`
+	Status    string               `json:"status"`
+	StartTime string               `json:"start_time"`
+	EndTime   string               `json:"end_time"`
+	Messages  []decodedScanMessage `json:"messages"`
+}
+
+type decodedScanMessage struct {
+	Level string `json:"level"`
+	Value string `json:"value"`
 }
 
 type decodedTool struct {
@@ -165,6 +171,9 @@ func TestSASTScanMetadata(t *testing.T) {
 	}
 	if doc.Scan.Status != "success" {
 		t.Errorf("scan.status = %q, want success", doc.Scan.Status)
+	}
+	if len(doc.Scan.Messages) != 0 {
+		t.Errorf("clean scan.messages = %+v, want omitted", doc.Scan.Messages)
 	}
 	assertDecodedTool(t, "analyzer", doc.Scan.Analyzer)
 	assertDecodedTool(t, "scanner", doc.Scan.Scanner)
@@ -378,6 +387,15 @@ func TestSASTIncompleteRunEmitsHonestyVulnerability(t *testing.T) {
 	doc := mustSAST(t, r, "15.2.1")
 	if doc.Scan.Status != "success" {
 		t.Errorf("scan.status = %q, want success so GitLab still ingests", doc.Scan.Status)
+	}
+	if len(doc.Scan.Messages) != 1 {
+		t.Fatalf("scan.messages = %+v, want one warn so the scan object is honest", doc.Scan.Messages)
+	}
+	if doc.Scan.Messages[0].Level != "warn" {
+		t.Errorf("scan.messages[0].level = %q, want warn", doc.Scan.Messages[0].Level)
+	}
+	if !strings.Contains(strings.ToLower(doc.Scan.Messages[0].Value), "not a clean review") {
+		t.Errorf("scan.messages[0].value = %q, want honesty text", doc.Scan.Messages[0].Value)
 	}
 	if len(doc.Vulnerabilities) == 0 {
 		t.Fatal("incomplete run rendered no vulnerabilities; looks like a clean scan")

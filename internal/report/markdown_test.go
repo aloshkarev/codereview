@@ -43,14 +43,17 @@ func TestMarkdownContainsCountsTableSummaryFooter(t *testing.T) {
 }
 
 func TestMarkdownTableOrderedBySeverityThenPathThenLine(t *testing.T) {
+	// Markdown emits Report.Findings as-is. This fixture is already in
+	// severity-then-path-then-line order, which Rank produces when
+	// confidence and blast tie.
 	r := &Report{
 		ToolVersion: "v",
 		Findings: []model.Finding{
-			testFinding("i", "b.go", "info-b", model.SeverityInfo, 1),
-			testFinding("c2", "a.go", "crit-a-20", model.SeverityCritical, 20),
 			testFinding("c1", "a.go", "crit-a-5", model.SeverityCritical, 5),
-			testFinding("m", "a.go", "major-a", model.SeverityMajor, 1),
+			testFinding("c2", "a.go", "crit-a-20", model.SeverityCritical, 20),
 			testFinding("c3", "b.go", "crit-b", model.SeverityCritical, 1),
+			testFinding("m", "a.go", "major-a", model.SeverityMajor, 1),
+			testFinding("i", "b.go", "info-b", model.SeverityInfo, 1),
 		},
 	}
 	doc := Markdown(r)
@@ -62,6 +65,19 @@ func TestMarkdownTableOrderedBySeverityThenPathThenLine(t *testing.T) {
 			t.Fatalf("title %q not found after previous row", title)
 		}
 		pos += i + len(title)
+	}
+}
+
+func TestMarkdownTableFollowsReportFindingsOrder(t *testing.T) {
+	high := testFinding("hi", "z.go", "high-conf-major", model.SeverityMajor, 1)
+	high.Confidence = 0.99
+	low := testFinding("lo", "a.go", "low-conf-major", model.SeverityMajor, 1)
+	low.Confidence = 0.10
+	doc := Markdown(&Report{ToolVersion: "v", Findings: []model.Finding{high, low}})
+	hi := strings.Index(doc, "high-conf-major")
+	lo := strings.Index(doc, "low-conf-major")
+	if hi < 0 || lo < 0 || hi > lo {
+		t.Fatalf("table must follow Report.Findings (Rank) order; got:\n%s", doc)
 	}
 }
 
@@ -153,6 +169,22 @@ func TestMarkdownZeroFindingsHasNoFindingsLineAndMarker(t *testing.T) {
 	}
 	if strings.Contains(doc, "Incomplete review") {
 		t.Error("clean empty report must not show the incomplete banner")
+	}
+}
+
+func TestMarkdownTriageDroppedIsQuietNotIncomplete(t *testing.T) {
+	doc := Markdown(&Report{
+		ToolVersion:   "crev-test",
+		TriageDropped: 3,
+	})
+	if strings.Contains(doc, "Incomplete review") {
+		t.Errorf("triage-only drop raised the incomplete banner:\n%s", doc)
+	}
+	if !strings.Contains(doc, "3 planned pass(es) dropped by triage") {
+		t.Errorf("missing triage drop mention:\n%s", doc)
+	}
+	if !strings.Contains(doc, "no findings") {
+		t.Errorf("want the clean empty-findings line:\n%s", doc)
 	}
 }
 

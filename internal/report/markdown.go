@@ -2,7 +2,6 @@ package report
 
 import (
 	"fmt"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -13,26 +12,19 @@ import (
 const summaryMarker = "<!-- crev:summary -->"
 
 func Markdown(r *Report) string {
+	// Report.Findings is Rank order from aggregation. Re-sorting by
+	// path would hide a high-confidence finding behind a same-severity
+	// neighbour on an earlier path.
 	findings := findingsOf(r)
-	sorted := append([]model.Finding(nil), findings...)
-	sort.SliceStable(sorted, func(i, j int) bool {
-		if ri, rj := sorted[i].Severity.Rank(), sorted[j].Severity.Rank(); ri != rj {
-			return ri > rj
-		}
-		if sorted[i].Path != sorted[j].Path {
-			return sorted[i].Path < sorted[j].Path
-		}
-		return sorted[i].Line < sorted[j].Line
-	})
 
 	var b strings.Builder
 	b.WriteString(summaryMarker)
 	b.WriteByte('\n')
 	b.WriteString("# crev review\n\n")
 	writeHonestyBanner(&b, r)
-	b.WriteString(severityCountsLine(sorted))
+	b.WriteString(severityCountsLine(findings))
 	b.WriteByte('\n')
-	if len(sorted) == 0 {
+	if len(findings) == 0 {
 		if r != nil && (r.Incomplete || r.Degraded) {
 			b.WriteString("no findings published; the review did not complete\n")
 		} else {
@@ -41,7 +33,7 @@ func Markdown(r *Report) string {
 	} else {
 		b.WriteString("| Severity | Path | Line | Rule | Title |\n")
 		b.WriteString("| --- | --- | --- | --- | --- |\n")
-		for _, f := range sorted {
+		for _, f := range findings {
 			fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n",
 				escapeCell(string(f.Severity)),
 				escapeCell(f.Path),
@@ -88,11 +80,12 @@ func writeHonestyBanner(b *strings.Builder, r *Report) {
 		b.WriteString("This is not a clean review. The change was not fully examined.\n\n")
 		fmt.Fprintf(b, "%d of %d planned passes completed (%d failed, %d dropped).\n\n",
 			r.PassesCompleted, r.PassesPlanned, r.PassesFailed, r.PassesDropped)
-		return
-	}
-	if r.CappedTotal > 0 {
+	} else if r.CappedTotal > 0 {
 		b.WriteString("## Capped review\n\n")
 		fmt.Fprintf(b, "%d verified finding(s) were withheld under configured caps.\n\n", r.CappedTotal)
+	}
+	if r.TriageDropped > 0 {
+		fmt.Fprintf(b, "%d planned pass(es) dropped by triage.\n\n", r.TriageDropped)
 	}
 }
 

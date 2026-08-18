@@ -31,12 +31,18 @@ type sastDocument struct {
 }
 
 type sastScan struct {
-	Analyzer  sastTool `json:"analyzer"`
-	Scanner   sastTool `json:"scanner"`
-	Type      string   `json:"type"`
-	Status    string   `json:"status"`
-	StartTime string   `json:"start_time"`
-	EndTime   string   `json:"end_time"`
+	Analyzer  sastTool          `json:"analyzer"`
+	Scanner   sastTool          `json:"scanner"`
+	Type      string            `json:"type"`
+	Status    string            `json:"status"`
+	StartTime string            `json:"start_time"`
+	EndTime   string            `json:"end_time"`
+	Messages  []sastScanMessage `json:"messages,omitempty"`
+}
+
+type sastScanMessage struct {
+	Level string `json:"level"`
+	Value string `json:"value"`
 }
 
 type sastTool struct {
@@ -108,10 +114,27 @@ func SAST(r *Report, schemaVersion string) ([]byte, error) {
 			Status:    "success",
 			StartTime: start,
 			EndTime:   end,
+			Messages:  sastScanMessages(r),
 		},
 		Vulnerabilities: vulns,
 	}
 	return marshalJSON(doc)
+}
+
+func sastScanMessages(r *Report) []sastScanMessage {
+	if r == nil {
+		return nil
+	}
+	if r.Incomplete || r.Degraded {
+		return []sastScanMessage{{Level: "warn", Value: honestyIncompleteTitle(r)}}
+	}
+	if r.CappedTotal > 0 {
+		return []sastScanMessage{{
+			Level: "warn",
+			Value: fmt.Sprintf("crev withheld %d verified finding(s) under configured caps", r.CappedTotal),
+		}}
+	}
+	return nil
 }
 
 func sastScanWindow(r *Report) (start, end string) {

@@ -82,16 +82,22 @@ func (a *Aggregate) Run(ctx context.Context, st *State) error {
 	}
 
 	stats := retainedStats(st, kept)
-	notes := upstreamNotes(st)
-	notes = append(notes, capNotes(capped, a.review.MaxFindingsPerFile, a.review.MaxFindingsTotal)...)
+	var extra []string
+	extra = append(extra, capNotes(capped, a.review.MaxFindingsPerFile, a.review.MaxFindingsTotal)...)
 
 	summary, fallback, err := a.summarise(ctx, kept, formatRunStats(st, planned, completed, failed, dropped, degraded, incomplete, kept, capped, cappedByFile))
 	if err != nil {
 		return err
 	}
 	if fallback {
-		notes = append(notes, "aggregate: used deterministic summary fallback")
+		extra = append(extra, "aggregate: used deterministic summary fallback")
 	}
+	if n := triageDropped(st); n > 0 {
+		// Operator-chosen drops (max_passes) stay green; they must
+		// still be visible so a zero-pass run is not silent.
+		extra = append(extra, fmt.Sprintf("aggregate: %d planned pass(es) dropped by triage", n))
+	}
+	notes := append(upstreamNotes(st), extra...)
 	summary = honestyPrefix(incomplete, degraded, planned, completed, failed, dropped, len(capped)) + summary
 
 	rep := &report.Report{
@@ -124,7 +130,7 @@ func (a *Aggregate) Run(ctx context.Context, st *State) error {
 	st.Summary = summary
 	st.Stats = stats
 	st.Report = rep
-	st.Notes = append(st.Notes, notes...)
+	st.Notes = append(st.Notes, extra...)
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("aggregate: %w", err)
 	}
@@ -186,8 +192,10 @@ func blastOf(f model.Finding, blast map[string]int) int {
 }
 
 // Rank orders findings by severity rank, then confidence, then blast
-// radius, then a unique ascending tail. Same inputs always produce the
-// same order. Analyzer and LLM findings share this list.
+// radius, then a unique ascending tail. Origin and Description follow
+// Title so a full eight-key collision cannot leak input order. Same
+// inputs always produce the same order. Analyzer and LLM findings
+// share this list.
 func Rank(findings []model.Finding, blast map[string]int) []model.Finding {
 	out := append([]model.Finding(nil), findings...)
 	sort.SliceStable(out, func(i, j int) bool {
@@ -213,7 +221,13 @@ func Rank(findings []model.Finding, blast map[string]int) []model.Finding {
 		if a.RuleID != b.RuleID {
 			return a.RuleID < b.RuleID
 		}
-		return a.Title < b.Title
+		if a.Title != b.Title {
+			return a.Title < b.Title
+		}
+		if a.Origin != b.Origin {
+			return a.Origin < b.Origin
+		}
+		return a.Description < b.Description
 	})
 	return out
 }
@@ -411,6 +425,7 @@ func capNotes(capped []report.CappedFinding, perFile, total int) []string {
 func formatRunStats(st *State, planned, completed, failed, dropped int, degraded, incomplete bool, kept []model.Finding, capped []report.CappedFinding, byFile map[string]int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "passes: %d of %d completed (%d failed, %d dropped)\n", completed, planned, failed, dropped)
+	fmt.Fprintf(&b, "triage_dropped: %d\n", triageDropped(st))
 	fmt.Fprintf(&b, "degraded: %t\n", degraded)
 	fmt.Fprintf(&b, "incomplete: %t\n", incomplete)
 	fmt.Fprintf(&b, "verify_degraded: %t\n", st.VerifyRun != nil && st.VerifyRun.Degraded)
