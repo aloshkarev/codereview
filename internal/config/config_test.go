@@ -4,12 +4,13 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestValidateDoesNotRequireGitLabToken(t *testing.T) {
 	cfg := &Config{
 		GitLab: GitLab{URL: "https://gitlab.example.com"},
-		LLM:    LLM{BaseURL: "http://127.0.0.1:8000/v1", StructuredOutput: StructuredOutputJSONSchema},
+		LLM:    LLM{BaseURL: "http://127.0.0.1:8000/v1", Timeout: Duration(120 * time.Second), StructuredOutput: StructuredOutputJSONSchema},
 		Review: Review{MinConfidence: 0.6, FailOn: "critical"},
 	}
 	if err := cfg.Validate(); err != nil {

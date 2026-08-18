@@ -1,0 +1,547 @@
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"gitlab.local/tools/codereview/internal/config"
+)
+
+type chatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type chatRequest struct {
+	Model             string             `json:"model"`
+	Messages          []chatMessage      `json:"messages"`
+	Temperature       float64            `json:"temperature"`
+	TopP              *float64           `json:"top_p,omitempty"`
+	Seed              int                `json:"seed"`
+	MaxTokens         int                `json:"max_tokens,omitempty"`
+	Stop              []string           `json:"stop,omitempty"`
+	Stream            bool               `json:"stream"`
+	ResponseFormat    *responseFormat    `json:"response_format,omitempty"`
+	StructuredOutputs *structuredOutputs `json:"structured_outputs,omitempty"`
+}
+
+type responseFormat struct {
+	Type       string         `json:"type"`
+	JSONSchema *jsonSchemaFmt `json:"json_schema,omitempty"`
+}
+
+type jsonSchemaFmt struct {
+	Name   string          `json:"name"`
+	Schema json.RawMessage `json:"schema"`
+	Strict bool            `json:"strict"`
+}
+
+type structuredOutputs struct {
+	JSON json.RawMessage `json:"json"`
+}
+
+type chatResponse struct {
+	Model   string `json:"model"`
+	Choices []struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	} `json:"choices"`
+	Usage *struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+		TotalTokens      int `json:"total_tokens"`
+	} `json:"usage"`
+}
+
+func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
+	if c == nil {
+		return Response{}, fmt.Errorf("llm: nil client")
+	}
+	if err := ctx.Err(); err != nil {
+		return Response{}, fmt.Errorf("llm: %w", err)
+	}
+	profile := c.resolveRole(req.Role)
+	schemaJSON := json.RawMessage(nil)
+	schemaName := ""
+	if req.Schema != nil {
+		schemaName = req.Schema.Name
+		prepared, err := PrepareSchema(req.Schema.JSON)
+		if err != nil {
+			return Response{}, err
+		}
+		schemaJSON = prepared
+	}
+
+	callCtx, cancel := c.withCallTimeout(ctx)
+	defer cancel()
+
+	schemaTries := 1 + c.schemaRetries()
+	var lastErr error
+	httpAttempts := 0
+	messages := c.messages(req)
+	for attempt := 0; attempt < schemaTries; attempt++ {
+		if err := callCtx.Err(); err != nil {
+			return Response{}, fmt.Errorf("llm: %w", err)
+		}
+		msgs := messages
+		if attempt > 0 {
+			msgs = append(append([]chatMessage(nil), messages...), chatMessage{Role: "user", Content: schemaRetryHint})
+			c.log.Info("llm schema retry", "role", req.Role, "attempt", attempt+1)
+		}
+		rawResp, n, err := c.completeTiers(callCtx, profile, msgs, req.Stop, schemaName, schemaJSON)
+		httpAttempts += n
+		if err != nil {
+			c.addUsage(rawResp.Usage)
+			return Response{Attempts: httpAttempts, Usage: rawResp.Usage, Model: rawResp.Model, Tier: rawResp.Tier}, err
+		}
+		c.addUsage(rawResp.Usage)
+		text := rawResp.Text
+		if req.Schema == nil {
+			c.log.Info("llm complete", "role", req.Role, "model", rawResp.Model, "tier", rawResp.Tier.String(), "attempts", httpAttempts)
+			return Response{Text: text, Model: rawResp.Model, Usage: rawResp.Usage, Attempts: httpAttempts, Tier: rawResp.Tier}, nil
+		}
+		extracted, err := ExtractJSON(text)
+		if err != nil {
+			lastErr = err
+			c.log.Debug("llm extract failed", "err", err.Error(), "excerpt", capString(c.redact(text), debugBodyCap))
+			continue
+		}
+		if err := Validate(req.Schema.JSON, extracted); err != nil {
+			lastErr = err
+			c.log.Debug("llm schema invalid", "err", err.Error(), "excerpt", capString(c.redact(string(extracted)), debugBodyCap))
+			continue
+		}
+		c.log.Info("llm complete", "role", req.Role, "model", rawResp.Model, "tier", rawResp.Tier.String(), "attempts", httpAttempts)
+		c.log.Debug("llm completion excerpt", "excerpt", capString(c.redact(string(extracted)), debugBodyCap))
+		return Response{Text: string(extracted), Model: rawResp.Model, Usage: rawResp.Usage, Attempts: httpAttempts, Tier: rawResp.Tier}, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("llm: schema validation failed")
+	}
+	return Response{Attempts: httpAttempts}, lastErr
+}
+
+func (c *Client) completeTiers(ctx context.Context, profile config.RoleConfig, messages []chatMessage, stop []string, schemaName string, schema json.RawMessage) (Response, int, error) {
+	start := c.startTier(schema != nil)
+	attempts := 0
+	var last error
+	for tier := start; tier <= TierExtract; tier++ {
+		if c.tierFailed(tier) && tier < TierExtract {
+			continue
+		}
+		body, err := c.buildRequest(profile, messages, stop, schemaName, schema, tier)
+		if err != nil {
+			return Response{}, attempts, err
+		}
+		resp, n, err := c.postWithRetry(ctx, body)
+		attempts += n
+		if err == nil {
+			resp.Tier = tier
+			return resp, attempts, nil
+		}
+		var tu *tierUnsupportedError
+		if errors.As(err, &tu) && tier < TierExtract {
+			c.markFailed(tier)
+			last = err
+			continue
+		}
+		return Response{Usage: resp.Usage, Model: resp.Model}, attempts, err
+	}
+	if last == nil {
+		last = fmt.Errorf("llm: no structured-output tier succeeded")
+	}
+	return Response{}, attempts, last
+}
+
+func (c *Client) buildRequest(profile config.RoleConfig, messages []chatMessage, stop []string, schemaName string, schema json.RawMessage, tier Tier) ([]byte, error) {
+	seed := defaultSeed
+	if profile.Seed != nil {
+		seed = *profile.Seed
+	}
+	maxTok := profile.MaxTokens
+	if maxTok <= 0 {
+		maxTok = defaultMaxTokens
+	}
+	req := chatRequest{
+		Model:       profile.Model,
+		Messages:    messages,
+		Temperature: profile.Temperature,
+		TopP:        profile.TopP,
+		Seed:        seed,
+		MaxTokens:   maxTok,
+		Stop:        stop,
+		Stream:      false,
+	}
+	if schema != nil {
+		switch tier {
+		case TierJSONSchema:
+			name := schemaName
+			if name == "" {
+				name = "crev"
+			}
+			req.ResponseFormat = &responseFormat{
+				Type: "json_schema",
+				JSONSchema: &jsonSchemaFmt{
+					Name:   name,
+					Schema: schema,
+					Strict: true,
+				},
+			}
+		case TierVLLMStructured:
+			req.StructuredOutputs = &structuredOutputs{JSON: schema}
+		}
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("llm: encode request: %w", err)
+	}
+	return raw, nil
+}
+
+func (c *Client) postWithRetry(ctx context.Context, body []byte) (Response, int, error) {
+	maxRetries := c.cfg.MaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	var lastResp Response
+	var lastErr error
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return lastResp, attempt, fmt.Errorf("llm: %w", err)
+		}
+		resp, retryable, delay, err := c.roundTrip(ctx, body)
+		lastResp = resp
+		if err == nil {
+			return resp, attempt + 1, nil
+		}
+		lastErr = err
+		if !retryable || attempt == maxRetries {
+			return resp, attempt + 1, err
+		}
+		if delay <= 0 {
+			delay = c.backoff(attempt)
+		}
+		if waitErr := c.wait(ctx, delay); waitErr != nil {
+			return resp, attempt + 1, fmt.Errorf("llm: %w", waitErr)
+		}
+		c.log.Info("llm retry", "attempt", attempt+2, "err", c.redact(err.Error()))
+	}
+	return lastResp, maxRetries + 1, lastErr
+}
+
+func (c *Client) roundTrip(ctx context.Context, body []byte) (Response, bool, time.Duration, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	if err != nil {
+		return Response{}, false, 0, fmt.Errorf("llm: new request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if c.apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	c.saveDump(httpReq, body)
+
+	httpResp, err := c.http.Do(httpReq)
+	if err != nil {
+		if ctx.Err() != nil {
+			return Response{}, false, 0, fmt.Errorf("llm: %w", ctx.Err())
+		}
+		return Response{}, true, 0, &TransportError{Err: fmt.Errorf("%s", c.redact(err.Error()))}
+	}
+	// Body is consumed below; Close error is not actionable after a completed read.
+	defer func() { _ = httpResp.Body.Close() }()
+
+	raw, err := io.ReadAll(io.LimitReader(httpResp.Body, maxResponseBody+1))
+	if err != nil {
+		if ctx.Err() != nil {
+			return Response{}, false, 0, fmt.Errorf("llm: %w", ctx.Err())
+		}
+		return Response{}, true, 0, &TransportError{Err: fmt.Errorf("%s", c.redact(err.Error()))}
+	}
+	if len(raw) > maxResponseBody {
+		return Response{}, false, 0, fmt.Errorf("llm: response body exceeded %d-byte cap", maxResponseBody)
+	}
+
+	if httpResp.StatusCode == http.StatusTooManyRequests || httpResp.StatusCode >= 500 {
+		he := &HTTPError{StatusCode: httpResp.StatusCode, Excerpt: c.excerpt(raw)}
+		delay, _ := parseRetryAfter(httpResp.Header.Get("Retry-After"))
+		return Response{}, true, delay, he
+	}
+	if httpResp.StatusCode == http.StatusBadRequest || httpResp.StatusCode == http.StatusUnprocessableEntity {
+		he := &HTTPError{StatusCode: httpResp.StatusCode, Excerpt: c.excerpt(raw)}
+		if constrainedRequest(body) {
+			return Response{}, false, 0, &tierUnsupportedError{status: httpResp.StatusCode, err: he}
+		}
+		return Response{}, false, 0, he
+	}
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		return Response{}, false, 0, &HTTPError{StatusCode: httpResp.StatusCode, Excerpt: c.excerpt(raw)}
+	}
+
+	var parsed chatResponse
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return Response{}, false, 0, fmt.Errorf("llm: decode response: %w", err)
+	}
+	if len(parsed.Choices) == 0 {
+		return Response{Model: parsed.Model}, false, 0, &NoChoicesError{}
+	}
+	out := Response{Text: parsed.Choices[0].Message.Content, Model: parsed.Model}
+	if parsed.Usage != nil {
+		out.Usage = Usage{
+			PromptTokens:     parsed.Usage.PromptTokens,
+			CompletionTokens: parsed.Usage.CompletionTokens,
+			TotalTokens:      parsed.Usage.TotalTokens,
+			Present:          true,
+		}
+	}
+	return out, false, 0, nil
+}
+
+func constrainedRequest(body []byte) bool {
+	return bytes.Contains(body, []byte(`"response_format"`)) || bytes.Contains(body, []byte(`"structured_outputs"`))
+}
+
+func (c *Client) withCallTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	d := time.Duration(c.cfg.Timeout)
+	if d <= 0 {
+		d = defaultCallTimeout
+	}
+	return context.WithTimeout(ctx, d)
+}
+
+func (c *Client) schemaRetries() int {
+	if c.cfg.SchemaRetries != nil {
+		if *c.cfg.SchemaRetries < 0 {
+			return 0
+		}
+		return *c.cfg.SchemaRetries
+	}
+	return defaultSchemaRetries
+}
+
+func (c *Client) startTier(hasSchema bool) Tier {
+	if !hasSchema {
+		return TierExtract
+	}
+	switch c.cfg.StructuredOutput {
+	case config.StructuredOutputNone:
+		return TierExtract
+	case config.StructuredOutputVLLM:
+		return TierVLLMStructured
+	default:
+		return TierJSONSchema
+	}
+}
+
+func (c *Client) tierFailed(t Tier) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.failed[t]
+}
+
+func (c *Client) markFailed(t Tier) {
+	if t >= TierExtract {
+		return
+	}
+	c.mu.Lock()
+	c.failed[t] = true
+	c.mu.Unlock()
+	c.log.Info("llm structured-output tier failed; will not retry this tier", "tier", t.String())
+}
+
+func (c *Client) resolveRole(role string) config.RoleConfig {
+	if r, ok := c.cfg.Roles[role]; ok && r.Model != "" {
+		return applyRoleDefaults(r)
+	}
+	def := c.cfg.DefaultRole
+	if def == "" {
+		def = "review"
+	}
+	if r, ok := c.cfg.Roles[def]; ok && r.Model != "" {
+		c.log.Info("llm role fallback", "requested", role, "fallback", def)
+		return applyRoleDefaults(r)
+	}
+	c.log.Info("llm role fallback", "requested", role, "fallback", "builtin")
+	seed := defaultSeed
+	return config.RoleConfig{Model: builtinModel, Temperature: 0, MaxTokens: defaultMaxTokens, Seed: &seed}
+}
+
+func applyRoleDefaults(r config.RoleConfig) config.RoleConfig {
+	if r.Seed == nil {
+		s := defaultSeed
+		r.Seed = &s
+	}
+	if r.MaxTokens <= 0 {
+		r.MaxTokens = defaultMaxTokens
+	}
+	return r
+}
+
+func (c *Client) messages(req Request) []chatMessage {
+	var msgs []chatMessage
+	if req.System != "" {
+		msgs = append(msgs, chatMessage{Role: "system", Content: req.System})
+	}
+	if req.User != "" {
+		msgs = append(msgs, chatMessage{Role: "user", Content: req.User})
+	}
+	return msgs
+}
+
+func (c *Client) addUsage(u Usage) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if u.Present {
+		c.usage.PromptTokens += u.PromptTokens
+		c.usage.CompletionTokens += u.CompletionTokens
+		c.usage.TotalTokens += u.TotalTokens
+		c.usage.Present = true
+	} else {
+		c.usage.UnknownCalls++
+	}
+}
+
+func (c *Client) backoff(attempt int) time.Duration {
+	initial := defaultInitialBack
+	if c.cfg.InitialBackoff != nil {
+		initial = time.Duration(*c.cfg.InitialBackoff)
+	}
+	max := defaultMaxBackoff
+	if c.cfg.MaxBackoff != nil {
+		max = time.Duration(*c.cfg.MaxBackoff)
+	}
+	d := initial
+	for i := 0; i < attempt; i++ {
+		if d > max/2 {
+			d = max
+			break
+		}
+		d *= 2
+	}
+	if d > max {
+		d = max
+	}
+	return c.jitter(attempt, d)
+}
+
+func defaultJitter(attempt int, base time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	span := int64(base / 5)
+	if span <= 0 {
+		return base
+	}
+	_ = attempt
+	return base + time.Duration(rand.Int64N(span+1))
+}
+
+func (c *Client) wait(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		remain := time.Until(dl)
+		if remain <= 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return context.DeadlineExceeded
+		}
+		if d > remain {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return context.DeadlineExceeded
+		}
+	}
+	if c.sleep == nil {
+		return defaultSleep(ctx, d)
+	}
+	return c.sleep(ctx, d)
+}
+
+func parseRetryAfter(h string) (time.Duration, bool) {
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return 0, false
+	}
+	if sec, err := strconv.Atoi(h); err == nil {
+		if sec < 0 {
+			return 0, false
+		}
+		return time.Duration(sec) * time.Second, true
+	}
+	if t, err := http.ParseTime(h); err == nil {
+		d := time.Until(t)
+		if d < 0 {
+			d = 0
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+func (c *Client) redact(s string) string {
+	if c.apiKey == "" || !strings.Contains(s, c.apiKey) {
+		return s
+	}
+	return strings.ReplaceAll(s, c.apiKey, redacted)
+}
+
+func redactAuth(v string) string {
+	if strings.HasPrefix(strings.ToLower(v), "bearer ") {
+		return "Bearer " + redacted
+	}
+	if v != "" {
+		return redacted
+	}
+	return v
+}
+
+func (c *Client) excerpt(b []byte) string {
+	s := c.redact(string(b))
+	if len(s) > errorExcerptCap {
+		return s[:errorExcerptCap] + stderrTruncMark
+	}
+	return s
+}
+
+func capString(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + stderrTruncMark
+}
+
+func (c *Client) saveDump(req *http.Request, body []byte) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s\n", req.Method, req.URL.String())
+	for k, vs := range req.Header {
+		for _, v := range vs {
+			if strings.EqualFold(k, "Authorization") {
+				v = redactAuth(v)
+			}
+			v = c.redact(v)
+			fmt.Fprintf(&b, "%s: %s\n", k, v)
+		}
+	}
+	b.WriteString("\n")
+	b.WriteString(capString(c.redact(string(body)), debugBodyCap))
+	dump := b.String()
+	c.mu.Lock()
+	c.dump = dump
+	c.mu.Unlock()
+	c.log.Debug("llm http request", "method", req.Method, "url", req.URL.String(), "body_excerpt", capString(c.redact(string(body)), debugBodyCap))
+}
+
+var _ Completer = (*Client)(nil)

@@ -14,27 +14,41 @@ llm:
   base_url: http://127.0.0.1:8000/v1
   api_key_env: CREV_LLM_API_KEY
   timeout: 120s
+  # Starting structured-output tier: json_schema, vllm_structured_outputs, or none.
+  # The client falls back to the next tier if this server rejects the field.
   structured_output: json_schema
   max_retries: 2
+  # Unmapped roles use this profile. Temperature 0 and a fixed seed keep reviews reproducible.
+  default_role: review
+  # Omitted backoff/schema_retries use client defaults (500ms, 8s, 1 extra schema attempt).
+  # Explicit 0s / 0 is rejected. max_retries: 0 remains valid (no HTTP retries).
+  # initial_backoff: 500ms
+  # max_backoff: 8s
+  # schema_retries: 1
   roles:
     triage:
       model: Qwen2.5-Coder-14B-Instruct
-      temperature: 0.1
+      temperature: 0
       max_tokens: 1024
       seed: 1
     review:
       model: Qwen2.5-Coder-14B-Instruct
-      temperature: 0.2
+      temperature: 0
       max_tokens: 4096
       seed: 1
     critic:
       model: Qwen2.5-Coder-14B-Instruct
-      temperature: 0.1
+      temperature: 0
       max_tokens: 2048
+      seed: 1
+    architecture:
+      model: Qwen2.5-Coder-14B-Instruct
+      temperature: 0
+      max_tokens: 4096
       seed: 1
     summary:
       model: Qwen2.5-Coder-14B-Instruct
-      temperature: 0.3
+      temperature: 0
       max_tokens: 2048
       seed: 1
 

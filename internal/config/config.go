@@ -50,6 +50,10 @@ type LLM struct {
 	Timeout          Duration              `yaml:"timeout"`
 	StructuredOutput StructuredOutputMode  `yaml:"structured_output"`
 	MaxRetries       int                   `yaml:"max_retries"`
+	DefaultRole      string                `yaml:"default_role"`
+	InitialBackoff   *Duration             `yaml:"initial_backoff"`
+	MaxBackoff       *Duration             `yaml:"max_backoff"`
+	SchemaRetries    *int                  `yaml:"schema_retries"`
 	Roles            map[string]RoleConfig `yaml:"roles"`
 }
 
@@ -62,10 +66,11 @@ const (
 )
 
 type RoleConfig struct {
-	Model       string  `yaml:"model"`
-	Temperature float64 `yaml:"temperature"`
-	MaxTokens   int     `yaml:"max_tokens"`
-	Seed        *int    `yaml:"seed"`
+	Model       string   `yaml:"model"`
+	Temperature float64  `yaml:"temperature"`
+	MaxTokens   int      `yaml:"max_tokens"`
+	Seed        *int     `yaml:"seed"`
+	TopP        *float64 `yaml:"top_p"`
 }
 
 type Analyzer struct {
@@ -162,6 +167,32 @@ var validStructuredOutput = map[StructuredOutputMode]struct{}{
 	StructuredOutputNone:       {},
 }
 
+// MaxTemperature is the inclusive upper bound for llm.roles.*.temperature.
+// It matches the OpenAI sampling range documented for chat completions.
+const MaxTemperature = 2.0
+
+const defaultLLMModel = "Qwen2.5-Coder-14B-Instruct"
+
+func defaultLLMRoles() map[string]RoleConfig {
+	return map[string]RoleConfig{
+		"triage":       defaultRole(defaultLLMModel, 0, 1024, 1),
+		"review":       defaultRole(defaultLLMModel, 0, 4096, 1),
+		"critic":       defaultRole(defaultLLMModel, 0, 2048, 1),
+		"architecture": defaultRole(defaultLLMModel, 0, 4096, 1),
+		"summary":      defaultRole(defaultLLMModel, 0, 2048, 1),
+	}
+}
+
+func defaultRole(model string, temperature float64, maxTokens, seed int) RoleConfig {
+	s := seed
+	return RoleConfig{
+		Model:       model,
+		Temperature: temperature,
+		MaxTokens:   maxTokens,
+		Seed:        &s,
+	}
+}
+
 // Default returns a Config with every documented product default. Unmarshal
 // YAML on top of this value so explicit zeros in the document win over defaults.
 func Default() Config {
@@ -175,6 +206,8 @@ func Default() Config {
 			Timeout:          Duration(120 * time.Second),
 			StructuredOutput: StructuredOutputJSONSchema,
 			MaxRetries:       2,
+			DefaultRole:      "review",
+			Roles:            defaultLLMRoles(),
 		},
 		Context: Context{
 			MaxTokens: 6000,
@@ -232,8 +265,31 @@ func (c *Config) Validate() error {
 	if c.LLM.BaseURL == "" {
 		return fmt.Errorf("llm.base_url: must not be empty")
 	}
+	if !absoluteHTTPURL(c.LLM.BaseURL) {
+		return fmt.Errorf("llm.base_url: must be an absolute http or https URL")
+	}
+	if c.LLM.Timeout <= 0 {
+		return fmt.Errorf("llm.timeout: must be positive")
+	}
+	if c.LLM.InitialBackoff != nil && *c.LLM.InitialBackoff <= 0 {
+		return fmt.Errorf("llm.initial_backoff: must be positive")
+	}
+	if c.LLM.MaxBackoff != nil && *c.LLM.MaxBackoff <= 0 {
+		return fmt.Errorf("llm.max_backoff: must be positive")
+	}
+	if c.LLM.SchemaRetries != nil && *c.LLM.SchemaRetries <= 0 {
+		return fmt.Errorf("llm.schema_retries: must be positive")
+	}
 	if _, ok := validStructuredOutput[c.LLM.StructuredOutput]; !ok {
 		return fmt.Errorf("llm.structured_output: unknown value %q", c.LLM.StructuredOutput)
+	}
+	for name, role := range c.LLM.Roles {
+		if role.Model == "" {
+			return fmt.Errorf("llm.roles.%s.model: must not be empty", name)
+		}
+		if role.Temperature < 0 || role.Temperature > MaxTemperature {
+			return fmt.Errorf("llm.roles.%s.temperature: must be in [0,%g]", name, MaxTemperature)
+		}
 	}
 	if c.Review.MinConfidence < 0 || c.Review.MinConfidence > 1 {
 		return fmt.Errorf("review.min_confidence: must be in [0,1]")
