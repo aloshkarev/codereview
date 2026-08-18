@@ -1,0 +1,19 @@
+diff --git a/src/main.rs b/src/main.rs
+index 1111111..2222222 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,4 +1,4 @@
+ fn main() {
+-    let x=1;
++    let x = 1;
+     println!("{x}");
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 3333333..4444444 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -8,5 +8,5 @@ pub fn add(a: i32, b: i32) -> i32 {
+ pub fn add(a: i32, b: i32) -> i32 {
+-    a+b
++    a + b
+ }

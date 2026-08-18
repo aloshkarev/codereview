@@ -1,0 +1,54 @@
+package adapters
+
+import (
+	"strings"
+	"testing"
+
+	"gitlab.local/tools/codereview/internal/model"
+)
+
+func TestCppcheckParsesFixture(t *testing.T) {
+	got := parseOrFatal(t, Cppcheck, fixture(t, "cppcheck.xml"), nil)
+	if len(got) != 2 {
+		t.Fatalf("len = %d, want 2", len(got))
+	}
+	want0 := wantFinding(
+		"cppcheck", "nullPointer", "src/session.c",
+		"Null pointer dereference: p",
+		18, 0, model.SeverityMajor,
+	)
+	want0.Title = "Null pointer dereference"
+	want0.CWE = "476"
+	assertFinding(t, got[0], want0)
+	if got[0].CWE != "476" {
+		t.Errorf("CWE = %q, want 476", got[0].CWE)
+	}
+
+	want1 := wantFinding(
+		"cppcheck", "unreadVariable", "src/util.c",
+		"Variable 'n' is assigned a value that is never used.",
+		7, 0, model.SeverityInfo,
+	)
+	want1.CWE = "563"
+	assertFinding(t, got[1], want1)
+	if got[1].CWE != "563" {
+		t.Errorf("CWE = %q, want 563", got[1].CWE)
+	}
+}
+
+func TestCppcheckMalformedReturnsError(t *testing.T) {
+	_, err := Cppcheck([]byte(`<errors><error id=`), nil, testReq())
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "cppcheck") {
+		t.Errorf("error %q: want cppcheck", err.Error())
+	}
+}
+
+func TestCppcheckReadsStderrWhenStdoutEmpty(t *testing.T) {
+	got := parseOrFatal(t, Cppcheck, nil, fixture(t, "cppcheck.xml"))
+	if len(got) != 2 {
+		t.Fatalf("len = %d, want 2", len(got))
+	}
+}

@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "semgrep",
+          "rules": [
+            {
+              "id": "python.lang.security.audit.dangerous-subprocess-use.dangerous-subprocess-use",
+              "shortDescription": {
+                "text": "Dangerous subprocess use"
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "help": {
+                "text": "Detected subprocess function with shell=True. This is dangerous."
+              }
+            },
+            {
+              "id": "python.lang.security.audit.formatted-sql-query.formatted-sql-query",
+              "shortDescription": {
+                "text": "Formatted SQL query"
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "help": {
+                "text": "Detected SQL query built with string formatting."
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "python.lang.security.audit.dangerous-subprocess-use.dangerous-subprocess-use",
+          "ruleIndex": 0,
+          "level": "error",
+          "message": {
+            "text": "Detected subprocess call with shell=True. This is dangerous."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/app.py"
+                },
+                "region": {
+                  "startLine": 12,
+                  "startColumn": 5,
+                  "endLine": 12,
+                  "endColumn": 42,
+                  "snippet": {
+                    "text": "subprocess.call(cmd, shell=True)"
+                  }
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "abc123"
+          }
+        },
+        {
+          "ruleId": "python.lang.security.audit.formatted-sql-query.formatted-sql-query",
+          "ruleIndex": 1,
+          "message": {
+            "text": "Detected SQL query using string formatting."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "file:///tmp/crev-repo/src/db.py"
+                },
+                "region": {
+                  "startLine": 40,
+                  "startColumn": 16,
+                  "endLine": 41,
+                  "snippet": {
+                    "text": "cursor.execute(\"SELECT * FROM t WHERE id = %s\" % uid)"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

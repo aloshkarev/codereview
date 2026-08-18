@@ -1,0 +1,2 @@
+pkg/print.go:18:5: printf: fmt.Printf format %s has arg n of wrong type int
+pkg/lock.go:7:2: copylocks: range copies lock value: github.com/demo/pkg.Counter contains sync.Mutex

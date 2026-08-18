@@ -1,0 +1,2 @@
+{"code":"SA4006","severity":"error","location":{"file":"pkg/unused.go","line":10,"column":2},"end":{"file":"pkg/unused.go","line":10,"column":5},"message":"this value of err is never used"}
+{"code":"S1000","severity":"warning","location":{"file":"cmd/app.go","line":24,"column":5},"end":{"file":"cmd/app.go","line":26,"column":6},"message":"should use for range instead of for { select {} }"}

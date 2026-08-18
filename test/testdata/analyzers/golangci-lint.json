@@ -1,0 +1,46 @@
+{
+  "Issues": [
+    {
+      "FromLinter": "errcheck",
+      "Text": "Error return value of `os.Open` is not checked",
+      "Severity": "warning",
+      "SourceLines": [
+        "\tf, _ := os.Open(path)"
+      ],
+      "Pos": {
+        "Filename": "pkg/open.go",
+        "Offset": 84,
+        "Line": 18,
+        "Column": 7
+      },
+      "ExpectNoLint": false
+    },
+    {
+      "FromLinter": "staticcheck",
+      "Text": "this value of `err` is never used (SA4006)",
+      "Severity": "",
+      "SourceLines": [
+        "\terr := do()"
+      ],
+      "Pos": {
+        "Filename": "cmd/main.go",
+        "Offset": 210,
+        "Line": 42,
+        "Column": 2
+      },
+      "ExpectNoLint": false
+    }
+  ],
+  "Report": {
+    "Linters": [
+      {
+        "Name": "errcheck",
+        "Enabled": true
+      },
+      {
+        "Name": "staticcheck",
+        "Enabled": true
+      }
+    ]
+  }
+}

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<results version="2">
+    <cppcheck version="2.13.0"/>
+    <errors>
+        <error id="nullPointer" severity="error" msg="Null pointer dereference" verbose="Null pointer dereference: p" cwe="476" file0="src/session.c">
+            <location file="src/session.c" line="18" column="5" info="Null pointer dereference"/>
+        </error>
+        <error id="unreadVariable" severity="style" msg="Variable 'n' is assigned a value that is never used." verbose="Variable 'n' is assigned a value that is never used." cwe="563">
+            <location file="src/util.c" line="7" column="9"/>
+        </error>
+    </errors>
+</results>

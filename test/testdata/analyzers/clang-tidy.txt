@@ -1,0 +1,10 @@
+src/session.cpp:12:5: warning: invalid case style for function 'StartSession' [readability-identifier-naming]
+   12 | void StartSession() {
+      |     ^
+      |     startSession
+src/buffer.cpp:40:1: error: 'ptr' used after it was moved [bugprone-use-after-move]
+   40 | ptr->clear();
+      | ^
+src/buffer.cpp:38:5: note: move occurred here [bugprone-use-after-move]
+   38 | auto other = std::move(ptr);
+      |     ^
