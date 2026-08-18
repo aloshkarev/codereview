@@ -512,6 +512,48 @@ index 1111111..2222222 100644
 	}
 }
 
+func TestParseUnquotedSpaceInNewPathOnly(t *testing.T) {
+	const diff = "diff --git a/foo.c b/foo bar.c\n"
+	files, err := ParseUnified(strings.NewReader(diff))
+	if err != nil {
+		t.Fatalf("ParseUnified: %v", err)
+	}
+	if len(files) != 1 {
+		t.Fatalf("files = %d, want 1", len(files))
+	}
+	if files[0].OldPath != "foo.c" || files[0].NewPath != "foo bar.c" {
+		t.Errorf("paths = %q -> %q, want foo.c -> foo bar.c", files[0].OldPath, files[0].NewPath)
+	}
+}
+
+func TestParseUnquotedSpaceInOldPathOnly(t *testing.T) {
+	// Token scan of this unquoted header is ambiguous (first token stops at
+	// the space in a/foo bar.c). The " b/" fallback can still recover it
+	// because " bar.c" is not the separator " b/". Stock git quotes such paths.
+	const diff = "diff --git a/foo bar.c b/foo.c\n"
+	files, err := ParseUnified(strings.NewReader(diff))
+	if err != nil {
+		t.Fatalf("ParseUnified: %v", err)
+	}
+	if len(files) != 1 {
+		t.Fatalf("files = %d, want 1", len(files))
+	}
+	if files[0].OldPath != "foo bar.c" || files[0].NewPath != "foo.c" {
+		t.Errorf("paths = %q -> %q, want foo bar.c -> foo.c", files[0].OldPath, files[0].NewPath)
+	}
+}
+
+func TestParseQuotedPathsRejectLeftover(t *testing.T) {
+	const diff = `diff --git "a/foo.c" "b/foo.c" leftover`
+	_, err := ParseUnified(strings.NewReader(diff))
+	if err == nil {
+		t.Fatal("ParseUnified: want error naming leftover text")
+	}
+	if !strings.Contains(err.Error(), "leftover") {
+		t.Errorf("error %q does not name leftover text", err)
+	}
+}
+
 func formatLines(lines []model.Line) string {
 	var b strings.Builder
 	for _, l := range lines {

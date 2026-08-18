@@ -178,7 +178,7 @@ func parseGitPathTokens(rest string) (oldPath, newPath string, ok bool, err erro
 		return "", "", false, nil
 	}
 	newQuoted := quotedToken(strings.TrimLeft(rest, " "))
-	newTok, _, err := nextPathToken(rest)
+	newTok, rest, err := nextPathToken(rest)
 	if err != nil {
 		if oldQuoted || newQuoted {
 			return "", "", false, err
@@ -196,6 +196,17 @@ func parseGitPathTokens(rest string) (oldPath, newPath string, ok bool, err erro
 	if err != nil {
 		if quotedToken(oldTok) || quotedToken(newTok) {
 			return "", "", false, err
+		}
+		return "", "", false, nil
+	}
+	// Token scan is unambiguous only when the header is fully consumed.
+	// Unquoted paths with spaces cannot be uniquely tokenized; git quotes
+	// them (core.quotePath). A leftover after an unquoted token falls back
+	// to the " b/" split, the only heuristic that can recover such a path.
+	leftover := strings.TrimSpace(rest)
+	if leftover != "" {
+		if oldQuoted && newQuoted {
+			return "", "", false, fmt.Errorf("leftover %q after git path tokens", leftover)
 		}
 		return "", "", false, nil
 	}
