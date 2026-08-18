@@ -34,8 +34,7 @@ func TestEveryQueryChecksRowsErr(t *testing.T) {
 			if !ok || fn.Body == nil {
 				return true
 			}
-			var queries []token.Pos
-			var hasRowsErr bool
+			var queryN, errN, closeN int
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
 				if !ok {
@@ -47,18 +46,36 @@ func TestEveryQueryChecksRowsErr(t *testing.T) {
 				}
 				switch sel.Sel.Name {
 				case "Query", "QueryContext":
-					queries = append(queries, sel.Sel.Pos())
+					queryN++
 				case "Err":
-					if id, ok := sel.X.(*ast.Ident); ok && (id.Name == "rows" || strings.Contains(strings.ToLower(id.Name), "row")) {
-						hasRowsErr = true
+					if isRowsRecv(sel.X) {
+						errN++
+					}
+				case "Close":
+					if isRowsRecv(sel.X) {
+						closeN++
 					}
 				}
 				return true
 			})
-			if len(queries) > 0 && !hasRowsErr {
-				t.Errorf("%s:%s queries without rows.Err() in the same function", name, fn.Name.Name)
+			if queryN == 0 {
+				return true
+			}
+			if errN < queryN {
+				t.Errorf("%s:%s: %d Query/QueryContext but %d rows.Err() (need one per query)", name, fn.Name.Name, queryN, errN)
+			}
+			if closeN < queryN {
+				t.Errorf("%s:%s: %d Query/QueryContext but %d rows.Close() (need one per query)", name, fn.Name.Name, queryN, closeN)
 			}
 			return true
 		})
 	}
+}
+
+func isRowsRecv(e ast.Expr) bool {
+	id, ok := e.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	return id.Name == "rows" || strings.Contains(strings.ToLower(id.Name), "row")
 }

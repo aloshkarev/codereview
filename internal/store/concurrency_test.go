@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -24,10 +25,10 @@ func TestConcurrentWritersAllSucceed(t *testing.T) {
 		i := i
 		go func() {
 			defer wg.Done()
-			f := finding("r", "a.go", "x", i+1, model.SeverityInfo)
+			f := finding("r", fmt.Sprintf("f%d.go", i), fmt.Sprintf("x%d", i), i+1, model.SeverityInfo)
 			pf := published(f, "p", 1, "sha")
 			pf.NoteID = i + 1
-			pf.DiscussionID = "d"
+			pf.DiscussionID = fmt.Sprintf("d%d", i)
 			errCh <- st.RecordPublished(ctx(), pf)
 		}()
 	}
@@ -37,6 +38,13 @@ func TestConcurrentWritersAllSucceed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("concurrent RecordPublished: %v", err)
 		}
+	}
+	all, err := st.PublishedFor(ctx(), "p", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 10 {
+		t.Fatalf("rows = %d, want 10 distinct fingerprints", len(all))
 	}
 }
 

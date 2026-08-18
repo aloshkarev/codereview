@@ -1,3 +1,23 @@
+// Package store persists published-finding fingerprints and run audit rows so
+// GitLab publishing is idempotent across pipeline retries.
+//
+// This package does not talk to GitLab. T19 calls the store, then GitLab, then
+// the store again. The ordering is mandatory:
+//
+//  1. DecideAndClaim — reserve the write lock and claim every post before any
+//     GitLab HTTP. Production publishing must not call Decide: two pipelines
+//     that both Decide then post will duplicate comments, and the store cannot
+//     stop that. Decide is dry-run only.
+//  2. GitLab create / update / resolve, or a marker search, exactly as the
+//     Action godoc requires. Every created discussion body must contain
+//     FingerprintMarker(fingerprint).
+//  3. RecordPublished or ConfirmResolved / ConfirmDismissed after GitLab
+//     succeeds. Never record success without the GitLab ids.
+//
+// ActionReconcile is the only path that recovers GitLab ids after a crash:
+// T19 searches discussions for FingerprintMarker before posting or resolving.
+// Omitting the marker, ignoring reconcile, calling Decide on a live run, or
+// recording empty ids silently loses the no-duplicate guarantee.
 package store
 
 import (
@@ -22,6 +42,7 @@ var (
 	ErrDisabled         = errors.New("store is disabled")
 	ErrMROpen           = errors.New("merge request is open")
 	ErrEmptyFingerprint = errors.New("empty fingerprint")
+	ErrEmptyGitLabIDs   = errors.New("empty GitLab discussion or note id")
 )
 
 type Store struct {
@@ -60,6 +81,8 @@ const (
 	StatusDismissed Status = "dismissed"
 )
 
+// PublishedFinding is the persisted identity of one fingerprint on one MR.
+// It holds GitLab ids and line/path/severity metadata, never review text.
 type PublishedFinding struct {
 	Fingerprint  string
 	ProjectPath  string
@@ -72,6 +95,7 @@ type PublishedFinding struct {
 	PublishedAt  time.Time
 	HeadSHA      string
 	Status       Status
+	ClaimedAt    time.Time
 }
 
 func Open(path string) (*Store, error) {
@@ -160,6 +184,11 @@ func (s *Store) Ping(ctx context.Context) error {
 	return nil
 }
 
+// Migrate applies pending schema versions inside one BEGIN IMMEDIATE
+// transaction. A crash mid-migration rolls the whole batch back: the version
+// bump and the CREATE statements commit together, so a current version cannot
+// be stored without its tables. Re-Migrate at the current version is a no-op
+// besides verifying those tables still exist.
 func (s *Store) Migrate(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -188,6 +217,28 @@ func (s *Store) Migrate(ctx context.Context) error {
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: migrate %s commit: %w", s.path, err)
+	}
+	if err := s.verifyRequiredTables(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+// requiredTables must exist once schema_version matches this binary. Synthetic
+// wreckage (version current, table dropped) is refused at Open; a real crash
+// mid-Migrate cannot produce that state because the transaction is atomic.
+var requiredTables = []string{"schema_version", "merge_requests", "published_findings", "runs"}
+
+func (s *Store) verifyRequiredTables(ctx context.Context) error {
+	for _, table := range requiredTables {
+		var name string
+		err := s.db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("store: %s missing table %s at schema version %d", s.path, table, currentSchemaVersion)
+		}
+		if err != nil {
+			return fmt.Errorf("store: %s verify table %s: %w", s.path, table, err)
+		}
 	}
 	return nil
 }
@@ -236,9 +287,17 @@ type execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
+// RecordPublished confirms a GitLab create or update after it succeeded.
+// Call this only after GitLab returned ids: DiscussionID must be non-empty
+// and NoteID must be non-zero. Recording without ids would mark the row
+// published and make the next DecideAndClaim skip forever, silencing a
+// finding that was never posted.
 func (s *Store) RecordPublished(ctx context.Context, f PublishedFinding) error {
 	if f.Fingerprint == "" {
 		return fmt.Errorf("store: record published: %w", ErrEmptyFingerprint)
+	}
+	if f.DiscussionID == "" || f.NoteID == 0 {
+		return fmt.Errorf("store: record published: %w", ErrEmptyGitLabIDs)
 	}
 	now := time.Now().Unix()
 	publishedAt := f.PublishedAt.Unix()
@@ -453,6 +512,8 @@ func scanPublished(sc interface{ Scan(dest ...any) error }) (PublishedFinding, e
 	if publishedAt > 0 {
 		p.PublishedAt = time.Unix(publishedAt, 0).UTC()
 	}
-	_ = claimedAt
+	if claimedAt > 0 {
+		p.ClaimedAt = time.Unix(claimedAt, 0).UTC()
+	}
 	return p, nil
 }

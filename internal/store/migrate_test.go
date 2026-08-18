@@ -80,6 +80,27 @@ func TestMigrateDoesNotApplyWhenAlreadyCurrent(t *testing.T) {
 	}
 }
 
+func TestOpenCurrentSchemaMissingTableErrors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	st := openPath(t, path)
+	if _, err := st.db.ExecContext(ctx(), `DROP TABLE published_findings`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Open(path)
+	if err == nil {
+		t.Fatal("expected error when a required table is missing at current schema version")
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Errorf("error %q does not name path", err)
+	}
+	if !strings.Contains(err.Error(), "published_findings") {
+		t.Errorf("error %q does not name missing table", err)
+	}
+}
+
 func TestOpenUnreadableDatabaseFailsClearly(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.db")

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -247,6 +248,214 @@ func TestDecideResolvedThenReturnedUpdates(t *testing.T) {
 	}
 	if len(decs) != 1 || decs[0].Action != ActionUpdate {
 		t.Fatalf("regression of resolved finding got %v, want update (reopen)", actionsOf(decs))
+	}
+}
+
+func TestDecideClaimThenAbsentFindingReconciles(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	first, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h1", Findings: []model.Finding{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first[0].Action != ActionPost {
+		t.Fatalf("first action = %s", first[0].Action)
+	}
+	got, ok, err := st.AlreadyPublished(ctx(), "p", 1, a.Fingerprint)
+	if err != nil || !ok {
+		t.Fatalf("claimed row missing: ok=%v err=%v", ok, err)
+	}
+	if got.ClaimedAt.IsZero() {
+		t.Fatal("ClaimedAt must be exported so T19 can log how stale a reconcile is")
+	}
+	// Crash after a (possibly successful) GitLab post: no RecordPublished, finding gone.
+	second, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second) != 1 {
+		t.Fatalf("decisions = %d, want 1", len(second))
+	}
+	d := second[0]
+	if d.Action != ActionReconcile {
+		t.Fatalf("action = %s, want reconcile so T19 searches FingerprintMarker", d.Action)
+	}
+	if d.Finding.Fingerprint != "" {
+		t.Errorf("Finding must be zero for an absent fingerprint, got %s", d.Finding.Fingerprint)
+	}
+	if d.Previous.Status != StatusClaimed {
+		t.Errorf("Previous.Status = %s, want claimed", d.Previous.Status)
+	}
+	if d.Previous.DiscussionID != "" || d.Previous.NoteID != 0 {
+		t.Errorf("ids discussion=%q note=%d, want empty", d.Previous.DiscussionID, d.Previous.NoteID)
+	}
+	if d.Previous.ClaimedAt.IsZero() {
+		t.Error("Previous.ClaimedAt must be set")
+	}
+}
+
+func TestRecordPublishedRejectsEmptyGitLabIDs(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	if _, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h1", Findings: []model.Finding{a}}); err != nil {
+		t.Fatal(err)
+	}
+	bad := published(a, "p", 1, "h1")
+	bad.DiscussionID = ""
+	bad.NoteID = 0
+	err := st.RecordPublished(ctx(), bad)
+	if err == nil {
+		t.Fatal("expected error for empty GitLab ids")
+	}
+	if !errors.Is(err, ErrEmptyGitLabIDs) {
+		t.Errorf("error = %v, want ErrEmptyGitLabIDs", err)
+	}
+	got, ok, err := st.AlreadyPublished(ctx(), "p", 1, a.Fingerprint)
+	if err != nil || !ok {
+		t.Fatalf("row missing after rejected record: ok=%v err=%v", ok, err)
+	}
+	if got.Status != StatusClaimed {
+		t.Errorf("status = %s, want claimed", got.Status)
+	}
+	decs, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: []model.Finding{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 1 || decs[0].Action != ActionReconcile {
+		t.Fatalf("after empty-id record got %v, want reconcile (not skip)", actionsOf(decs))
+	}
+}
+
+func TestRecordPublishedZeroValueIDsRejected(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	err := st.RecordPublished(ctx(), PublishedFinding{
+		Fingerprint: a.Fingerprint,
+		ProjectPath: "p",
+		MRIID:       1,
+	})
+	if err == nil {
+		t.Fatal("expected error for zero-value GitLab ids")
+	}
+	if !errors.Is(err, ErrEmptyGitLabIDs) {
+		t.Errorf("error = %v, want ErrEmptyGitLabIDs", err)
+	}
+	_, ok, err := st.AlreadyPublished(ctx(), "p", 1, a.Fingerprint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Fatal("rejected record must not insert a published row")
+	}
+}
+
+func TestDecideDisappearAndReturnTwice(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 10, model.SeverityInfo)
+	rec := published(a, "p", 1, "h1")
+	if err := st.RecordPublished(ctx(), rec); err != nil {
+		t.Fatal(err)
+	}
+	in := DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2"}
+	gone, err := st.DecideAndClaim(ctx(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gone) != 1 || gone[0].Action != ActionResolve {
+		t.Fatalf("first disappear got %v, want resolve", actionsOf(gone))
+	}
+	if err := st.ConfirmResolved(ctx(), "p", 1, a.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	in.Findings = []model.Finding{a}
+	in.HeadSHA = "h3"
+	back, err := st.DecideAndClaim(ctx(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(back) != 1 || back[0].Action != ActionUpdate {
+		t.Fatalf("first return got %v, want update", actionsOf(back))
+	}
+	if err := st.RecordPublished(ctx(), published(a, "p", 1, "h3")); err != nil {
+		t.Fatal(err)
+	}
+	in.Findings = nil
+	in.HeadSHA = "h4"
+	gone2, err := st.DecideAndClaim(ctx(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gone2) != 1 || gone2[0].Action != ActionResolve {
+		t.Fatalf("second disappear got %v, want resolve", actionsOf(gone2))
+	}
+	if err := st.ConfirmResolved(ctx(), "p", 1, a.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	in.Findings = []model.Finding{a}
+	in.HeadSHA = "h5"
+	back2, err := st.DecideAndClaim(ctx(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(back2) != 1 || back2[0].Action != ActionUpdate {
+		t.Fatalf("second return got %v, want update", actionsOf(back2))
+	}
+}
+
+func TestDecideTwoFindingsSwapLinesBothUpdate(t *testing.T) {
+	st := openTemp(t)
+	a10 := finding("r1", "a.go", "aaa", 10, model.SeverityInfo)
+	b20 := finding("r2", "a.go", "bbb", 20, model.SeverityMinor)
+	if _, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h1", Findings: []model.Finding{a10, b20}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordPublished(ctx(), published(a10, "p", 1, "h1")); err != nil {
+		t.Fatal(err)
+	}
+	recB := published(b20, "p", 1, "h1")
+	recB.DiscussionID = "d2"
+	recB.NoteID = 22
+	if err := st.RecordPublished(ctx(), recB); err != nil {
+		t.Fatal(err)
+	}
+	a20 := finding("r1", "a.go", "aaa", 20, model.SeverityInfo)
+	b10 := finding("r2", "a.go", "bbb", 10, model.SeverityMinor)
+	decs, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: []model.Finding{a20, b10}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 2 {
+		t.Fatalf("decisions = %d, want 2", len(decs))
+	}
+	for _, d := range decs {
+		if d.Action != ActionUpdate {
+			t.Errorf("fingerprint %s: action = %s, want update", d.Finding.Fingerprint, d.Action)
+		}
+	}
+}
+
+func TestDecideHeadSHAChangeBetweenClaimAndConfirm(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	if _, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h1", Findings: []model.Finding{a}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordPublished(ctx(), published(a, "p", 1, "h2")); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := st.AlreadyPublished(ctx(), "p", 1, a.Fingerprint)
+	if err != nil || !ok {
+		t.Fatalf("row missing: ok=%v err=%v", ok, err)
+	}
+	if got.HeadSHA != "h2" {
+		t.Errorf("HeadSHA = %q, want h2 (confirm SHA wins)", got.HeadSHA)
+	}
+	decs, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: []model.Finding{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 1 || decs[0].Action != ActionSkip {
+		t.Fatalf("after confirm with new SHA got %v, want skip", actionsOf(decs))
 	}
 }
 

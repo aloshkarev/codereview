@@ -9,16 +9,50 @@ import (
 	"gitlab.local/tools/codereview/internal/model"
 )
 
+// Action is the T19 publish step for one fingerprint. Honour every value;
+// an unhandled case compiles and silently drops crash-recovery findings.
 type Action string
 
 const (
-	ActionPost      Action = "post"
-	ActionUpdate    Action = "update"
-	ActionSkip      Action = "skip"
-	ActionResolve   Action = "resolve"
+	// ActionPost: no stored row. T19 creates a GitLab discussion whose body
+	// contains FingerprintMarker(Finding.Fingerprint), then RecordPublished
+	// with the returned discussion and note ids.
+	ActionPost Action = "post"
+
+	// ActionUpdate: stored row exists, fingerprint is still in the report, and
+	// path/line/severity changed or status was resolved (regression). T19 PUTs
+	// the note / unresolves using Previous GitLab ids, then RecordPublished.
+	ActionUpdate Action = "update"
+
+	// ActionSkip: published and unchanged, or dismissed by a human. T19 must
+	// not call GitLab.
+	ActionSkip Action = "skip"
+
+	// ActionResolve: stored row has GitLab ids and the fingerprint is absent.
+	// T19 resolves the discussion using Previous.DiscussionID (do not delete),
+	// then ConfirmResolved. Ids are already known; do not search the marker.
+	ActionResolve Action = "resolve"
+
+	// ActionReconcile: stored row is claimed (or otherwise has empty GitLab
+	// ids). T19 must not post blindly. Search MR discussions for
+	// FingerprintMarker(Previous.Fingerprint), then:
+	//
+	//   - Finding present: marker found → RecordPublished with those ids;
+	//     marker missing → treat as post (claim already held) and
+	//     RecordPublished after create.
+	//   - Finding is the zero value (the finding disappeared): marker found →
+	//     resolve that discussion then ConfirmResolved; marker missing →
+	//     ConfirmResolved with no HTTP.
+	//
+	// This is the only action that recovers a comment posted then unconfirmed
+	// when the store has no ids. A dedicated action would be dropped by a
+	// switch that handles only post/update/skip/resolve.
 	ActionReconcile Action = "reconcile"
 )
 
+// DecideInput is one pipeline run's findings for one merge request.
+// Every Finding.Fingerprint must be non-empty; honesty renderer issues are
+// not in Report.Findings and must not be passed in.
 type DecideInput struct {
 	ProjectPath string
 	MRIID       int
@@ -26,20 +60,35 @@ type DecideInput struct {
 	Findings    []model.Finding
 }
 
+// Decision is one fingerprint's publish action for T19.
+// Finding is the current-report finding for post, update, skip, and reconcile
+// while the finding is still present. Finding is the zero value when the
+// fingerprint is absent (resolve, or reconcile of a claimed row whose finding
+// disappeared). Previous is the stored row for update, skip, resolve, and
+// reconcile.
 type Decision struct {
 	Action   Action
 	Finding  model.Finding
 	Previous PublishedFinding
 }
 
+// FingerprintMarker returns the HTML comment T19 must embed in every created
+// discussion body. After a crash, ActionReconcile recovers GitLab ids only by
+// searching for this marker. Omitting it makes crash-after-post indistinguishable
+// from crash-before-post except by posting a duplicate.
 func FingerprintMarker(fp string) string {
 	return "<!-- crev:fp=" + fp + " -->"
 }
 
+// Decide returns the same actions as DecideAndClaim without writing.
+// Dry-run only. Production publishing must call DecideAndClaim.
 func (s *Store) Decide(ctx context.Context, in DecideInput) ([]Decision, error) {
 	return s.decide(ctx, in, false)
 }
 
+// DecideAndClaim plans actions and, in one BEGIN IMMEDIATE transaction, inserts
+// status=claimed for every post. Call this before any GitLab HTTP. Confirm
+// after GitLab with RecordPublished or ConfirmResolved.
 func (s *Store) DecideAndClaim(ctx context.Context, in DecideInput) ([]Decision, error) {
 	return s.decide(ctx, in, true)
 }
@@ -128,9 +177,16 @@ func planDecisions(in DecideInput, stored []PublishedFinding) []Decision {
 	}
 	sort.Slice(absent, func(i, j int) bool { return absent[i].Fingerprint < absent[j].Fingerprint })
 	for _, p := range absent {
-		out = append(out, Decision{Action: ActionResolve, Previous: p})
+		out = append(out, Decision{Action: actionForAbsent(p), Previous: p})
 	}
 	return out
+}
+
+func actionForAbsent(p PublishedFinding) Action {
+	if p.DiscussionID == "" || p.NoteID == 0 {
+		return ActionReconcile
+	}
+	return ActionResolve
 }
 
 func actionForExisting(f model.Finding, p PublishedFinding) Action {
@@ -152,10 +208,15 @@ func actionForExisting(f model.Finding, p PublishedFinding) Action {
 	}
 }
 
+// ConfirmResolved records that T19 resolved the GitLab discussion.
+// Call this after GitLab resolve succeeds (or after reconcile of an absent
+// claimed row found no marker, so there is nothing to resolve).
 func (s *Store) ConfirmResolved(ctx context.Context, projectPath string, mrIID int, fingerprint string) error {
 	return s.setStatus(ctx, projectPath, mrIID, fingerprint, StatusResolved)
 }
 
+// ConfirmDismissed records that a human resolved or dismissed the thread
+// while the finding is still present. Subsequent Decide returns skip.
 func (s *Store) ConfirmDismissed(ctx context.Context, projectPath string, mrIID int, fingerprint string) error {
 	return s.setStatus(ctx, projectPath, mrIID, fingerprint, StatusDismissed)
 }
