@@ -1,0 +1,16 @@
+{
+  "id": "concurrency.go",
+  "version": "1",
+  "risk_class": "concurrency",
+  "title": "Go concurrency and data races",
+  "languages": ["go"],
+  "role": "review",
+  "severity_cap": "critical",
+  "evidence": {
+    "require_span": true,
+    "span_must_match_file": true,
+    "primary_on_changed_line": true,
+    "min_confidence": 0.6,
+    "min_spans": 1
+  }
+}

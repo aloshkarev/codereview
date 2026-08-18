@@ -1,0 +1,16 @@
+{
+  "id": "memory.cpp",
+  "version": "1",
+  "risk_class": "memory",
+  "title": "C++ lifetime, move-from and this",
+  "languages": ["cpp"],
+  "role": "review",
+  "severity_cap": "blocker",
+  "evidence": {
+    "require_span": true,
+    "span_must_match_file": true,
+    "primary_on_changed_line": true,
+    "min_confidence": 0.6,
+    "min_spans": 1
+  }
+}

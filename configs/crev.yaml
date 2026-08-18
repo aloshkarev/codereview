@@ -209,6 +209,17 @@ review:
   critic_enabled: true
   max_files_reviewed: 50
   max_hunk_lines: 400
+  # Pack identifiers are the embedded registry (risk class, optionally
+  # qualified as class.language). Unknown keys are a validation error so a
+  # typo cannot silently leave a pack running. Omitted entries stay enabled.
+  # Pointer fields: omitted keeps the pack default; enabled: false and
+  # min_confidence: 0 are explicit.
+  # packs:
+  #   performance:
+  #     enabled: false
+  #   security:
+  #     severity_cap: critical
+  #     min_confidence: 0.75
 
 publish:
   inline: true

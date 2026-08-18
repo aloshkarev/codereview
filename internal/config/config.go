@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net/url"
+	"sort"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -106,14 +107,24 @@ type ContextProvider struct {
 }
 
 type Review struct {
-	MaxFindingsPerFile int      `yaml:"max_findings_per_file"`
-	MaxFindingsTotal   int      `yaml:"max_findings_total"`
-	MinConfidence      float64  `yaml:"min_confidence"`
-	FailOn             string   `yaml:"fail_on"`
-	Passes             []string `yaml:"passes"`
-	CriticEnabled      bool     `yaml:"critic_enabled"`
-	MaxFilesReviewed   int      `yaml:"max_files_reviewed"`
-	MaxHunkLines       int      `yaml:"max_hunk_lines"`
+	MaxFindingsPerFile int                   `yaml:"max_findings_per_file"`
+	MaxFindingsTotal   int                   `yaml:"max_findings_total"`
+	MinConfidence      float64               `yaml:"min_confidence"`
+	FailOn             string                `yaml:"fail_on"`
+	Passes             []string              `yaml:"passes"`
+	CriticEnabled      bool                  `yaml:"critic_enabled"`
+	MaxFilesReviewed   int                   `yaml:"max_files_reviewed"`
+	MaxHunkLines       int                   `yaml:"max_hunk_lines"`
+	Packs              map[string]PackConfig `yaml:"packs"`
+}
+
+// PackConfig overlays an embedded rule pack. Pointers preserve the Task 1
+// contract: an omitted field keeps the pack default; an explicit zero is
+// distinct (enabled: false, min_confidence: 0).
+type PackConfig struct {
+	Enabled       *bool    `yaml:"enabled"`
+	SeverityCap   *string  `yaml:"severity_cap"`
+	MinConfidence *float64 `yaml:"min_confidence"`
 }
 
 type Publish struct {
@@ -152,8 +163,37 @@ var defaultPasses = []string{
 	"performance",
 }
 
+// KnownPackIdentifiers is the closed set of embedded rule-pack IDs.
+// internal/rules tests that the registry matches this list exactly so a typo
+// in review.packs is rejected at Load instead of silently ignored.
+func KnownPackIdentifiers() []string {
+	return []string{
+		"correctness",
+		"concurrency",
+		"concurrency.go",
+		"concurrency.rust",
+		"memory",
+		"memory.c",
+		"memory.cpp",
+		"memory.rust",
+		"error_handling",
+		"security",
+		"api_contract",
+		"resource",
+		"performance",
+	}
+}
+
 var validFailOn = map[string]struct{}{
 	"none":     {},
+	"info":     {},
+	"minor":    {},
+	"major":    {},
+	"critical": {},
+	"blocker":  {},
+}
+
+var validSeverity = map[string]struct{}{
 	"info":     {},
 	"minor":    {},
 	"major":    {},
@@ -313,6 +353,39 @@ func (c *Config) Validate() error {
 	for i, p := range c.Context.Providers {
 		if err := validateContextProvider(i, p); err != nil {
 			return err
+		}
+	}
+	if err := c.validatePacks(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c *Config) validatePacks() error {
+	known := make(map[string]struct{}, 16)
+	for _, id := range KnownPackIdentifiers() {
+		known[id] = struct{}{}
+	}
+	ids := make([]string, 0, len(c.Review.Packs))
+	for id := range c.Review.Packs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		ov := c.Review.Packs[id]
+		if id == "" {
+			return fmt.Errorf("review.packs: empty identifier")
+		}
+		if _, ok := known[id]; !ok {
+			return fmt.Errorf("review.packs: unknown pack identifier %q", id)
+		}
+		if ov.SeverityCap != nil {
+			if _, ok := validSeverity[*ov.SeverityCap]; !ok {
+				return fmt.Errorf("review.packs.%s.severity_cap: unknown value %q", id, *ov.SeverityCap)
+			}
+		}
+		if ov.MinConfidence != nil && (*ov.MinConfidence < 0 || *ov.MinConfidence > 1) {
+			return fmt.Errorf("review.packs.%s.min_confidence: must be in [0,1]", id)
 		}
 	}
 	return nil

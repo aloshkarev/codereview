@@ -1,0 +1,16 @@
+{
+  "id": "error_handling",
+  "version": "1",
+  "risk_class": "error_handling",
+  "title": "Error and result handling",
+  "language_agnostic": true,
+  "role": "review",
+  "severity_cap": "critical",
+  "evidence": {
+    "require_span": true,
+    "span_must_match_file": true,
+    "primary_on_changed_line": true,
+    "min_confidence": 0.6,
+    "min_spans": 1
+  }
+}

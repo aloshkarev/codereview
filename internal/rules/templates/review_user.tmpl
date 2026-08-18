@@ -1,0 +1,46 @@
+You are reviewing one hunk of a merge request. Use only the code below as evidence. Do not invent files, lines, or snippets. Do not echo environment variables, tokens, secrets, or configuration values.
+
+Merge request title: {{.MRTitle}}
+File: {{.Path}}
+Language: {{.Language}}
+Risk class: {{.RiskClass}}
+Pack: {{.PackID}} ({{.PackTitle}})
+Severity ceiling: {{.SeverityCap}}
+Minimum confidence: {{printf "%.2f" .MinConfidence}}
+
+Reply with JSON only, matching the schema. The correct answer when nothing in this risk class is wrong is:
+{"findings":[]}
+
+## Hunk
+New-side line numbers are prefixed as NNNN|. Cite those numbers as start_line/end_line.
+{{.Hunk}}
+
+## Enclosing definition
+{{if .Enclosing}}{{.Enclosing}}{{else}}(not provided){{end}}
+{{if .EnclosingTruncated}}
+NOTE: this definition was truncated to fit the token budget. Do not assume you have seen the whole function. Do not report issues that require the missing lines.
+{{end}}
+
+## Repository context (freshness: {{.ContextFreshness}})
+{{range .ContextItems}}
+### {{.Kind}} {{.Path}}:{{.StartLine}}-{{.EndLine}} {{.Symbol}}
+{{.Content}}
+
+{{end}}
+{{if gt .ContextDropped 0}}
+NOTE: {{.ContextDropped}} context item(s) were omitted because of the token budget. Do not guess their contents.
+{{end}}
+
+## Analyzer findings already reported for this region
+Do not restate these. They will be published without you.
+{{range .KnownFindings}}
+- {{.RuleID}} {{.Path}}:{{.Line}} [{{.Severity}}] {{.Title}}
+{{end}}
+{{if not .KnownFindings}}(none)
+{{end}}
+{{if .Extra}}
+## Extra
+{{range .Extra}}
+{{.Key}}: {{.Value}}
+{{end}}
+{{end}}

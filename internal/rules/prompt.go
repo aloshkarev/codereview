@@ -1,0 +1,258 @@
+package rules
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	revctx "gitlab.local/tools/codereview/internal/context"
+	"gitlab.local/tools/codereview/internal/llm"
+	"gitlab.local/tools/codereview/internal/model"
+)
+
+const truncatedMark = "... truncated"
+
+// Input is everything a review-pack prompt may mention. Maps on Extra are
+// rendered in sorted key order so identical maps yield identical bytes.
+type Input struct {
+	Language      model.Language
+	Path          string
+	Hunk          string
+	Enclosing     string
+	Context       revctx.Pack
+	BudgetTokens  int
+	KnownFindings []model.Finding
+	MRTitle       string
+	Extra         map[string]string
+}
+
+// Prompt is a fully rendered LLM request. This package does not send it.
+type Prompt struct {
+	System string
+	User   string
+	Role   string
+	Schema llm.Schema
+}
+
+type promptView struct {
+	Path               string
+	Language           string
+	MRTitle            string
+	Hunk               string
+	Enclosing          string
+	EnclosingTruncated bool
+	ContextFreshness   string
+	ContextItems       []itemView
+	ContextDropped     int
+	KnownFindings      []findingView
+	Extra              []kv
+	PackID             string
+	PackTitle          string
+	RiskClass          string
+	SeverityCap        string
+	MinConfidence      float64
+}
+
+type itemView struct {
+	Kind      string
+	Path      string
+	StartLine int
+	EndLine   int
+	Symbol    string
+	Content   string
+}
+
+type findingView struct {
+	RuleID   string
+	Path     string
+	Line     int
+	Severity string
+	Title    string
+}
+
+type kv struct {
+	Key   string
+	Value string
+}
+
+// Render produces a deterministic prompt. Identical Input values yield
+// byte-identical System and User strings. Context is packed with
+// context.PackItems; dropped or truncated pieces are named in the user text.
+func (p *Pack) Render(in Input) (Prompt, error) {
+	if p == nil {
+		return Prompt{}, fmt.Errorf("rules: nil pack")
+	}
+	view, err := buildView(p, in)
+	if err != nil {
+		return Prompt{}, err
+	}
+	sys, err := execTemplate(p.sysTmpl, view)
+	if err != nil {
+		return Prompt{}, fmt.Errorf("render system: %w", err)
+	}
+	user, err := execTemplate(p.userTmpl, view)
+	if err != nil {
+		return Prompt{}, fmt.Errorf("render user: %w", err)
+	}
+	return Prompt{
+		System: sys,
+		User:   user,
+		Role:   p.Role,
+		Schema: llm.Schema{Name: schemaName(p.ID), JSON: p.Schema},
+	}, nil
+}
+
+func schemaName(id string) string {
+	s := strings.ReplaceAll(id, ".", "_")
+	if s == "" {
+		return "findings"
+	}
+	return s + "_findings"
+}
+
+func buildView(p *Pack, in Input) (promptView, error) {
+	enclosing, truncated, items, dropped := packContext(in)
+	known := append([]model.Finding(nil), in.KnownFindings...)
+	sort.Slice(known, func(i, j int) bool {
+		if known[i].Path != known[j].Path {
+			return known[i].Path < known[j].Path
+		}
+		if known[i].Line != known[j].Line {
+			return known[i].Line < known[j].Line
+		}
+		return known[i].RuleID < known[j].RuleID
+	})
+	findings := make([]findingView, 0, len(known))
+	for _, f := range known {
+		findings = append(findings, findingView{
+			RuleID:   f.RuleID,
+			Path:     f.Path,
+			Line:     f.Line,
+			Severity: f.Severity.String(),
+			Title:    f.Title,
+		})
+	}
+	ctxItems := make([]itemView, 0, len(items))
+	for _, it := range items {
+		ctxItems = append(ctxItems, itemView{
+			Kind:      string(it.Kind),
+			Path:      it.Path,
+			StartLine: it.StartLine,
+			EndLine:   it.EndLine,
+			Symbol:    it.Symbol,
+			Content:   it.Content,
+		})
+	}
+	fresh := string(in.Context.Freshness)
+	if fresh == "" {
+		fresh = string(revctx.FreshnessUnknown)
+	}
+	return promptView{
+		Path:               in.Path,
+		Language:           string(in.Language),
+		MRTitle:            in.MRTitle,
+		Hunk:               in.Hunk,
+		Enclosing:          enclosing,
+		EnclosingTruncated: truncated,
+		ContextFreshness:   fresh,
+		ContextItems:       ctxItems,
+		ContextDropped:     dropped,
+		KnownFindings:      findings,
+		Extra:              sortedKV(in.Extra),
+		PackID:             p.ID,
+		PackTitle:          p.Title,
+		RiskClass:          string(p.RiskClass),
+		SeverityCap:        p.SeverityCap.String(),
+		MinConfidence:      p.Evidence.MinConfidence,
+	}, nil
+}
+
+func packContext(in Input) (enclosing string, truncated bool, items []revctx.Item, dropped int) {
+	ctx := append([]revctx.Item(nil), in.Context.Items...)
+	if in.BudgetTokens <= 0 {
+		return in.Enclosing, false, ctx, 0
+	}
+	all := make([]revctx.Item, 0, 1+len(ctx))
+	hasEnc := in.Enclosing != ""
+	if hasEnc {
+		all = append(all, revctx.Item{
+			Kind:    revctx.KindDefinitions,
+			Path:    in.Path,
+			Symbol:  "enclosing",
+			Content: in.Enclosing,
+		})
+	}
+	all = append(all, ctx...)
+	packed, _ := revctx.PackItems(all, in.BudgetTokens)
+	if hasEnc && len(packed) > 0 && packed[0].Symbol == "enclosing" {
+		enc := packed[0].Content
+		trunc := strings.Contains(enc, truncatedMark)
+		keptCtx := packed[1:]
+		return enc, trunc, keptCtx, len(ctx) - len(keptCtx)
+	}
+	if hasEnc {
+		return "", true, packed, len(ctx) - len(packed)
+	}
+	return "", false, packed, len(ctx) - len(packed)
+}
+
+func sortedKV(m map[string]string) []kv {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]kv, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, kv{Key: k, Value: m[k]})
+	}
+	return out
+}
+
+// TriageInput is the hunk plus language for the triage template.
+type TriageInput struct {
+	Path     string
+	Language model.Language
+	Hunk     string
+}
+
+type triageView struct {
+	Path     string
+	Language string
+	Hunk     string
+	Classes  []string
+}
+
+// RenderTriage lists the closed taxonomy and asks the model to select classes.
+func (r *Registry) RenderTriage(in TriageInput) (Prompt, error) {
+	if r == nil {
+		return Prompt{}, fmt.Errorf("rules: nil registry")
+	}
+	classes := make([]string, 0, 8)
+	for _, c := range AllRiskClasses() {
+		classes = append(classes, string(c))
+	}
+	view := triageView{
+		Path:     in.Path,
+		Language: string(in.Language),
+		Hunk:     in.Hunk,
+		Classes:  classes,
+	}
+	sys, err := execTemplate(r.triageSys, view)
+	if err != nil {
+		return Prompt{}, fmt.Errorf("render triage system: %w", err)
+	}
+	user, err := execTemplate(r.triageUser, view)
+	if err != nil {
+		return Prompt{}, fmt.Errorf("render triage user: %w", err)
+	}
+	return Prompt{
+		System: sys,
+		User:   user,
+		Role:   "triage",
+		Schema: llm.Schema{Name: "triage_classes", JSON: r.triageSchema},
+	}, nil
+}

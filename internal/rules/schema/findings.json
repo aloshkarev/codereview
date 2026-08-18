@@ -1,0 +1,50 @@
+{
+  "type": "object",
+  "properties": {
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "rule_id": { "type": "string" },
+          "title": { "type": "string" },
+          "description": { "type": "string" },
+          "severity": {
+            "type": "string",
+            "enum": ["info", "minor", "major", "critical", "blocker"]
+          },
+          "confidence": { "type": "number" },
+          "path": { "type": "string" },
+          "start_line": { "type": "integer" },
+          "end_line": { "type": "integer" },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": { "type": "string" },
+                "start_line": { "type": "integer" },
+                "end_line": { "type": "integer" },
+                "snippet": { "type": "string" }
+              },
+              "required": ["path", "start_line", "end_line", "snippet"]
+            }
+          },
+          "suggestion": { "type": "string" },
+          "cwe": { "type": "string" }
+        },
+        "required": [
+          "title",
+          "description",
+          "severity",
+          "confidence",
+          "path",
+          "start_line",
+          "end_line",
+          "evidence"
+        ]
+      }
+    }
+  },
+  "required": ["findings"]
+}

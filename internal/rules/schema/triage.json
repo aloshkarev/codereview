@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "properties": {
+    "classes": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "correctness",
+          "concurrency",
+          "memory",
+          "error_handling",
+          "security",
+          "api_contract",
+          "resource",
+          "performance"
+        ]
+      }
+    }
+  },
+  "required": ["classes"]
+}

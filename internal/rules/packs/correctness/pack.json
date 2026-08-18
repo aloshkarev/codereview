@@ -1,0 +1,16 @@
+{
+  "id": "correctness",
+  "version": "1",
+  "risk_class": "correctness",
+  "title": "Logic and invariant errors",
+  "language_agnostic": true,
+  "role": "review",
+  "severity_cap": "major",
+  "evidence": {
+    "require_span": true,
+    "span_must_match_file": true,
+    "primary_on_changed_line": true,
+    "min_confidence": 0.6,
+    "min_spans": 1
+  }
+}

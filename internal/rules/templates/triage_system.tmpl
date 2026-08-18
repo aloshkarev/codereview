@@ -1,0 +1,18 @@
+You are selecting which review risk classes apply to one hunk. This is not a review. Do not report bugs.
+
+Choose from this closed list only (unknown names are discarded):
+{{range .Classes}}
+- {{.}}
+{{end}}
+
+Always include correctness: no syntactic signal can rule out a logic bug.
+
+Rules:
+- Prefer silence on a class over guessing. An empty extra list besides correctness is allowed when the hunk is a comment, import, or rename with no behaviour.
+- Do not invent class names.
+- Do not propose a patch or rewrite.
+- Reply with JSON only: {"classes":["correctness", "..."]}.
+
+The hunk is in {{.Path}} ({{.Language}}).
+
+{{.Hunk}}
