@@ -158,75 +158,49 @@ var validStructuredOutput = map[StructuredOutputMode]struct{}{
 	StructuredOutputNone:       {},
 }
 
-func (c *Config) applyDefaults() {
-	if c.GitLab.TokenEnv == "" {
-		c.GitLab.TokenEnv = "CREV_GITLAB_TOKEN"
-	}
-	if c.GitLab.Timeout == 0 {
-		c.GitLab.Timeout = Duration(30 * time.Second)
-	}
-	if c.LLM.APIKeyEnv == "" {
-		c.LLM.APIKeyEnv = "CREV_LLM_API_KEY"
-	}
-	if c.LLM.Timeout == 0 {
-		c.LLM.Timeout = Duration(120 * time.Second)
-	}
-	if c.LLM.StructuredOutput == "" {
-		c.LLM.StructuredOutput = StructuredOutputJSONSchema
-	}
-	if c.LLM.MaxRetries == 0 {
-		c.LLM.MaxRetries = 2
-	}
-	if c.Context.MaxTokens == 0 {
-		c.Context.MaxTokens = 6000
-	}
-	if c.Review.MaxFindingsPerFile == 0 {
-		c.Review.MaxFindingsPerFile = 5
-	}
-	if c.Review.MaxFindingsTotal == 0 {
-		c.Review.MaxFindingsTotal = 25
-	}
-	if c.Review.MinConfidence == 0 {
-		c.Review.MinConfidence = 0.6
-	}
-	if c.Review.FailOn == "" {
-		c.Review.FailOn = "critical"
-	}
-	if !c.Review.CriticEnabled {
-		c.Review.CriticEnabled = true
-	}
-	if c.Review.MaxFilesReviewed == 0 {
-		c.Review.MaxFilesReviewed = 50
-	}
-	if c.Review.MaxHunkLines == 0 {
-		c.Review.MaxHunkLines = 400
-	}
-	if len(c.Review.Passes) == 0 {
-		c.Review.Passes = append([]string(nil), defaultPasses...)
-	}
-	if c.Publish.Artifacts.Dir == "" {
-		c.Publish.Artifacts.Dir = "."
-	}
-	if c.Publish.Artifacts.CodeQuality == "" {
-		c.Publish.Artifacts.CodeQuality = "gl-code-quality-report.json"
-	}
-	if c.Publish.Artifacts.SAST == "" {
-		c.Publish.Artifacts.SAST = "gl-crev-sast-report.json"
-	}
-	if c.Publish.Artifacts.Markdown == "" {
-		c.Publish.Artifacts.Markdown = "crev-report.md"
-	}
-	if c.Publish.Artifacts.SASTSchemaVersion == "" {
-		c.Publish.Artifacts.SASTSchemaVersion = "15.2.1"
-	}
-	if c.Store.Path == "" {
-		c.Store.Path = ".crev/state.db"
-	}
-	if c.Log.Level == "" {
-		c.Log.Level = "info"
-	}
-	if c.Log.Format == "" {
-		c.Log.Format = "text"
+// Default returns a Config with every documented product default. Unmarshal
+// YAML on top of this value so explicit zeros in the document win over defaults.
+func Default() Config {
+	return Config{
+		GitLab: GitLab{
+			TokenEnv: "CREV_GITLAB_TOKEN",
+			Timeout:  Duration(30 * time.Second),
+		},
+		LLM: LLM{
+			APIKeyEnv:        "CREV_LLM_API_KEY",
+			Timeout:          Duration(120 * time.Second),
+			StructuredOutput: StructuredOutputJSONSchema,
+			MaxRetries:       2,
+		},
+		Context: Context{
+			MaxTokens: 6000,
+		},
+		Review: Review{
+			MaxFindingsPerFile: 5,
+			MaxFindingsTotal:   25,
+			MinConfidence:      0.6,
+			FailOn:             "critical",
+			Passes:             append([]string(nil), defaultPasses...),
+			CriticEnabled:      true,
+			MaxFilesReviewed:   50,
+			MaxHunkLines:       400,
+		},
+		Publish: Publish{
+			Artifacts: Artifacts{
+				Dir:               ".",
+				CodeQuality:       "gl-code-quality-report.json",
+				SAST:              "gl-crev-sast-report.json",
+				Markdown:          "crev-report.md",
+				SASTSchemaVersion: "15.2.1",
+			},
+		},
+		Store: Store{
+			Path: ".crev/state.db",
+		},
+		Log: Log{
+			Level:  "info",
+			Format: "text",
+		},
 	}
 }
 

@@ -16,16 +16,15 @@ func LoadWithEnv(path string, getenv func(string) string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
-	cfg := &Config{}
-	if err := yaml.Unmarshal(data, cfg); err != nil {
+	cfg := Default()
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
-	cfg.applyDefaults()
-	if err := applyEnv(cfg, getenv); err != nil {
+	if err := applyEnv(&cfg, getenv); err != nil {
 		return nil, fmt.Errorf("env overrides for %s: %w", path, err)
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("validate config %s: %w", path, err)
 	}
-	return cfg, nil
+	return &cfg, nil
 }

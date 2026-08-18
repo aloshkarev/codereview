@@ -401,3 +401,109 @@ func TestLoadReferenceConfigValidates(t *testing.T) {
 		t.Fatalf("Validate reference config: %v", err)
 	}
 }
+
+func TestLoadHonoursExplicitCriticDisabled(t *testing.T) {
+	path := writeConfig(t, minimalYAML+`
+review:
+  critic_enabled: false
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Review.CriticEnabled {
+		t.Fatal("review.critic_enabled: false must stay false")
+	}
+}
+
+func TestLoadHonoursExplicitMinConfidenceZero(t *testing.T) {
+	path := writeConfig(t, minimalYAML+`
+review:
+  min_confidence: 0
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Review.MinConfidence != 0 {
+		t.Errorf("review.min_confidence = %v, want 0", cfg.Review.MinConfidence)
+	}
+}
+
+func TestLoadHonoursExplicitMaxRetriesZero(t *testing.T) {
+	path := writeConfig(t, `
+gitlab:
+  url: https://gitlab.example.com
+llm:
+  base_url: http://127.0.0.1:8000/v1
+  max_retries: 0
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.LLM.MaxRetries != 0 {
+		t.Errorf("llm.max_retries = %d, want 0", cfg.LLM.MaxRetries)
+	}
+}
+
+func TestLoadOmittingZerosKeepsDocumentedDefaults(t *testing.T) {
+	path := writeConfig(t, minimalYAML)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.Review.CriticEnabled {
+		t.Error("omitted critic_enabled, want default true")
+	}
+	if cfg.Review.MinConfidence != 0.6 {
+		t.Errorf("omitted min_confidence = %v, want 0.6", cfg.Review.MinConfidence)
+	}
+	if cfg.LLM.MaxRetries != 2 {
+		t.Errorf("omitted max_retries = %d, want 2", cfg.LLM.MaxRetries)
+	}
+}
+
+func TestLoadReviewPassesReplacesDefaultSlice(t *testing.T) {
+	path := writeConfig(t, minimalYAML+`
+review:
+  passes: [correctness]
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := []string{"correctness"}
+	if !reflect.DeepEqual(cfg.Review.Passes, want) {
+		t.Errorf("review.passes = %#v, want exactly %#v (yaml.v3 must replace, not append)", cfg.Review.Passes, want)
+	}
+}
+
+func TestDefaultValidateRequiresOperatorFields(t *testing.T) {
+	// Default() fills every product default. Validate still requires the operator
+	// to supply gitlab.url (GitLab instance) and llm.base_url (LLM endpoint);
+	// those cannot be guessed. Other Validate-checked fields (structured_output,
+	// fail_on, min_confidence) have defaults, so they are not operator-required.
+	cfg := Default()
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Default() must not pass Validate without operator URLs")
+	}
+	if !strings.Contains(err.Error(), "gitlab.url") {
+		t.Fatalf("first missing operator field should be gitlab.url, got %v", err)
+	}
+
+	cfg.GitLab.URL = "https://gitlab.example.com"
+	err = cfg.Validate()
+	if err == nil {
+		t.Fatal("Default() with only gitlab.url must still fail on llm.base_url")
+	}
+	if !strings.Contains(err.Error(), "llm.base_url") {
+		t.Fatalf("second missing operator field should be llm.base_url, got %v", err)
+	}
+
+	cfg.LLM.BaseURL = "http://127.0.0.1:8000/v1"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Default() plus operator URLs should Validate: %v", err)
+	}
+}
