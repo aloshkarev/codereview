@@ -1,0 +1,6 @@
+bin/
+.crev/
+*.db
+.superpowers/
+gl-*-report.json
+crev-report.md
