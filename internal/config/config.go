@@ -116,6 +116,58 @@ type Review struct {
 	MaxFilesReviewed   int                   `yaml:"max_files_reviewed"`
 	MaxHunkLines       int                   `yaml:"max_hunk_lines"`
 	Packs              map[string]PackConfig `yaml:"packs"`
+	Triage             TriageConfig          `yaml:"triage"`
+}
+
+// TriageConfig is the T12 overlay. Pointers preserve omitted vs explicit zero
+// (Task 10). This is not review.packs: disabling a class here skips the pass
+// entirely; disabling concurrency.go still falls back to agnostic concurrency.
+type TriageConfig struct {
+	MaxPasses      *int                         `yaml:"max_passes"`
+	ConsultModel   *bool                        `yaml:"consult_model"`
+	MaxConcurrency *int                         `yaml:"max_concurrency"`
+	Classes        map[string]TriageClassConfig `yaml:"classes"`
+}
+
+type TriageClassConfig struct {
+	Enabled *bool `yaml:"enabled"`
+}
+
+const (
+	DefaultTriageMaxPasses      = 80
+	DefaultTriageMaxConcurrency = 4
+)
+
+func (t TriageConfig) PassCap() int {
+	if t.MaxPasses == nil {
+		return DefaultTriageMaxPasses
+	}
+	return *t.MaxPasses
+}
+
+func (t TriageConfig) ConsultEnabled() bool {
+	if t.ConsultModel == nil {
+		return true
+	}
+	return *t.ConsultModel
+}
+
+func (t TriageConfig) Concurrency() int {
+	if t.MaxConcurrency == nil {
+		return DefaultTriageMaxConcurrency
+	}
+	return *t.MaxConcurrency
+}
+
+func (t TriageConfig) ClassEnabled(class string) bool {
+	if t.Classes == nil {
+		return true
+	}
+	ov, ok := t.Classes[class]
+	if !ok || ov.Enabled == nil {
+		return true
+	}
+	return *ov.Enabled
 }
 
 // PackConfig overlays an embedded rule pack. Pointers preserve the Task 1
@@ -166,6 +218,12 @@ var defaultPasses = []string{
 // KnownPackIdentifiers is the closed set of embedded rule-pack IDs.
 // internal/rules tests that the registry matches this list exactly so a typo
 // in review.packs is rejected at Load instead of silently ignored.
+// KnownRiskClasses is the closed taxonomy used by triage.classes.
+// A pack identifier such as concurrency.go is not a risk class.
+func KnownRiskClasses() []string {
+	return append([]string(nil), defaultPasses...)
+}
+
 func KnownPackIdentifiers() []string {
 	return []string{
 		"correctness",
@@ -358,6 +416,9 @@ func (c *Config) Validate() error {
 	if err := c.validatePacks(); err != nil {
 		return err
 	}
+	if err := c.validateTriage(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -386,6 +447,34 @@ func (c *Config) validatePacks() error {
 		}
 		if ov.MinConfidence != nil && (*ov.MinConfidence < 0 || *ov.MinConfidence > 1) {
 			return fmt.Errorf("review.packs.%s.min_confidence: must be in [0,1]", id)
+		}
+	}
+	return nil
+}
+
+func (c *Config) validateTriage() error {
+	t := c.Review.Triage
+	if t.MaxPasses != nil && *t.MaxPasses <= 0 {
+		return fmt.Errorf("review.triage.max_passes: must be positive")
+	}
+	if t.MaxConcurrency != nil && *t.MaxConcurrency <= 0 {
+		return fmt.Errorf("review.triage.max_concurrency: must be positive")
+	}
+	known := make(map[string]struct{}, len(defaultPasses))
+	for _, id := range defaultPasses {
+		known[id] = struct{}{}
+	}
+	ids := make([]string, 0, len(t.Classes))
+	for id := range t.Classes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if id == "" {
+			return fmt.Errorf("review.triage.classes: empty identifier")
+		}
+		if _, ok := known[id]; !ok {
+			return fmt.Errorf("review.triage.classes: unknown risk class %q", id)
 		}
 	}
 	return nil

@@ -209,6 +209,22 @@ review:
   critic_enabled: true
   max_files_reviewed: 50
   max_hunk_lines: 400
+  # Triage decides which (hunk, risk class) pairs become review passes.
+  # Pointers: omitted max_passes uses 80; an explicit 0 is a validation
+  # error so a typo cannot mean "unlimited". consult_model omitted is
+  # true (cheap model only for uncertain classes). Explicit false is
+  # fully deterministic rules-only and is not a degraded run.
+  # max_concurrency omitted is 4; explicit 0 is rejected.
+  # classes.*.enabled does not duplicate review.packs: disabling
+  # performance here skips the class entirely; disabling the
+  # performance pack still lets triage select it (Lookup then misses).
+  triage:
+    max_passes: 80
+    consult_model: true
+    max_concurrency: 4
+    # classes:
+    #   performance:
+    #     enabled: false
   # Pack identifiers are the embedded registry (risk class, optionally
   # qualified as class.language). Unknown keys are a validation error so a
   # typo cannot silently leave a pack running. Omitted entries stay enabled.
