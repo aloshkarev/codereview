@@ -264,6 +264,26 @@ review:
   aggregate:
     summary_llm: true
     fail_on_degraded: true
+  # Architectural pass (T17). One pass per merge request, not per hunk.
+  # omitted enabled is true; explicit false skips the pass (not an error).
+  # omitted max_depth is 2 (same as builtin KindImpact); explicit 0 is rejected.
+  # omitted max_callers is 16; explicit 0 is rejected. Remaining sites are named
+  # as omitted in the prompt rather than flooding a small model.
+  # omitted pass_timeout is 90s; explicit 0s is rejected.
+  # layers: empty disables layering checks. may_depend_on must name declared
+  # layers; an unknown name is a validation error.
+  architecture:
+    enabled: true
+    max_depth: 2
+    max_callers: 16
+    pass_timeout: 90s
+    # layers:
+    #   - name: api
+    #     paths: ["internal/api"]
+    #     may_depend_on: ["api", "service"]
+    #   - name: service
+    #     paths: ["internal/service"]
+    #     may_depend_on: ["service"]
   # Pack identifiers are the embedded registry (risk class, optionally
   # qualified as class.language). Unknown keys are a validation error so a
   # typo cannot silently leave a pack running. Omitted entries stay enabled.

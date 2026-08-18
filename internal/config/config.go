@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"sort"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -120,6 +121,7 @@ type Review struct {
 	Executor           ExecutorConfig        `yaml:"executor"`
 	Verify             VerifyConfig          `yaml:"verify"`
 	Aggregate          AggregateConfig       `yaml:"aggregate"`
+	Architecture       ArchitectureConfig    `yaml:"architecture"`
 }
 
 // VerifyConfig is the T15 overlay. Pointers preserve omitted vs explicit zero
@@ -166,6 +168,9 @@ const (
 	DefaultVerifyCriticTimeout      = 60 * time.Second
 	DefaultVerifyDedupProximity     = 2
 	DefaultVerifyUnconstrainedFloor = 0.8
+	DefaultArchitectureMaxDepth     = 2
+	DefaultArchitectureMaxCallers   = 16
+	DefaultArchitecturePassTimeout  = 90 * time.Second
 )
 
 func (t TriageConfig) PassCap() int {
@@ -269,6 +274,50 @@ func (a AggregateConfig) FailWhenDegraded() bool {
 	return *a.FailOnDegraded
 }
 
+// ArchitectureConfig is the T17 overlay. Pointers preserve omitted vs
+// explicit zero (Task 10). An empty Layers list disables layering checks.
+type ArchitectureConfig struct {
+	Enabled     *bool     `yaml:"enabled"`
+	MaxDepth    *int      `yaml:"max_depth"`
+	MaxCallers  *int      `yaml:"max_callers"`
+	PassTimeout *Duration `yaml:"pass_timeout"`
+	Layers      []Layer   `yaml:"layers"`
+}
+
+type Layer struct {
+	Name        string   `yaml:"name"`
+	Paths       []string `yaml:"paths"`
+	MayDependOn []string `yaml:"may_depend_on"`
+}
+
+func (a ArchitectureConfig) EnabledPass() bool {
+	if a.Enabled == nil {
+		return true
+	}
+	return *a.Enabled
+}
+
+func (a ArchitectureConfig) Depth() int {
+	if a.MaxDepth == nil {
+		return DefaultArchitectureMaxDepth
+	}
+	return *a.MaxDepth
+}
+
+func (a ArchitectureConfig) CallerCap() int {
+	if a.MaxCallers == nil {
+		return DefaultArchitectureMaxCallers
+	}
+	return *a.MaxCallers
+}
+
+func (a ArchitectureConfig) Timeout() time.Duration {
+	if a.PassTimeout == nil {
+		return DefaultArchitecturePassTimeout
+	}
+	return time.Duration(*a.PassTimeout)
+}
+
 func (t TriageConfig) ClassEnabled(class string) bool {
 	if t.Classes == nil {
 		return true
@@ -349,6 +398,7 @@ func KnownPackIdentifiers() []string {
 		"api_contract",
 		"resource",
 		"performance",
+		"architecture",
 	}
 }
 
@@ -544,6 +594,9 @@ func (c *Config) Validate() error {
 	if err := c.validateAggregate(); err != nil {
 		return err
 	}
+	if err := c.validateArchitecture(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -637,6 +690,45 @@ func (c *Config) validateVerify() error {
 }
 
 func (c *Config) validateAggregate() error {
+	return nil
+}
+
+func (c *Config) validateArchitecture() error {
+	a := c.Review.Architecture
+	if a.MaxDepth != nil && *a.MaxDepth <= 0 {
+		return fmt.Errorf("review.architecture.max_depth: must be positive")
+	}
+	if a.MaxCallers != nil && *a.MaxCallers <= 0 {
+		return fmt.Errorf("review.architecture.max_callers: must be positive")
+	}
+	if a.PassTimeout != nil && *a.PassTimeout <= 0 {
+		return fmt.Errorf("review.architecture.pass_timeout: must be positive")
+	}
+	names := make(map[string]int, len(a.Layers))
+	for i, layer := range a.Layers {
+		if layer.Name == "" {
+			return fmt.Errorf("review.architecture.layers[%d].name: must not be empty", i)
+		}
+		if prev, dup := names[layer.Name]; dup {
+			return fmt.Errorf("review.architecture.layers[%d].name: duplicate name %q (also layers[%d])", i, layer.Name, prev)
+		}
+		names[layer.Name] = i
+		if len(layer.Paths) == 0 {
+			return fmt.Errorf("review.architecture.layers[%d].paths: must not be empty", i)
+		}
+		for j, p := range layer.Paths {
+			if strings.TrimSpace(p) == "" {
+				return fmt.Errorf("review.architecture.layers[%d].paths[%d]: must not be empty", i, j)
+			}
+		}
+	}
+	for i, layer := range a.Layers {
+		for _, dep := range layer.MayDependOn {
+			if _, ok := names[dep]; !ok {
+				return fmt.Errorf("review.architecture.layers[%d].may_depend_on: unknown layer %q", i, dep)
+			}
+		}
+	}
 	return nil
 }
 

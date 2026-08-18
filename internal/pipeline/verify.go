@@ -22,6 +22,7 @@ type VerifyOptions struct {
 	MaxTokens int
 	Packs     map[HunkRef]revctx.Pack
 	Log       *slog.Logger
+	Index     *revctx.Index
 }
 
 type Verify struct {
@@ -32,6 +33,7 @@ type Verify struct {
 	maxTokens int
 	packs     map[HunkRef]revctx.Pack
 	log       *slog.Logger
+	idx       *revctx.Index
 }
 
 func NewVerify(opts VerifyOptions) *Verify {
@@ -51,6 +53,7 @@ func NewVerify(opts VerifyOptions) *Verify {
 		maxTokens: maxTok,
 		packs:     opts.Packs,
 		log:       log,
+		idx:       opts.Index,
 	}
 }
 
@@ -82,6 +85,11 @@ func (v *Verify) Run(ctx context.Context, st *State) error {
 		if !got.Grounded {
 			rejections = append(rejections, Rejection{Finding: f, Stage: "grounding", Reasons: got.Reasons})
 			v.debugReject(f, got.Reasons)
+			continue
+		}
+		if caller := v.checkArchitectureCaller(f, st); !caller.Grounded {
+			rejections = append(rejections, Rejection{Finding: f, Stage: "grounding", Reasons: caller.Reasons})
+			v.debugReject(f, caller.Reasons)
 			continue
 		}
 		if hasReason(got.Reasons, ReasonOutOfDiff) {
@@ -191,6 +199,19 @@ func (v *Verify) debugReject(f model.Finding, reasons []string) {
 		return
 	}
 	v.log.Debug("verify reject", "rule", f.RuleID, "path", f.Path, "line", f.Line, "reasons", reasons)
+}
+
+func (v *Verify) checkArchitectureCaller(f model.Finding, st *State) GroundingResult {
+	if f.Category != string(rules.ClassArchitecture) {
+		return GroundingResult{Grounded: true}
+	}
+	if v == nil || v.idx == nil {
+		return GroundingResult{Grounded: true}
+	}
+	if architectureCallerInIndex(f, v.idx, st.Change) {
+		return GroundingResult{Grounded: true}
+	}
+	return GroundingResult{Reasons: []string{ReasonCallerSiteNotInIndex}}
 }
 
 func (v *Verify) packFor(st *State, f model.Finding) *rules.Pack {

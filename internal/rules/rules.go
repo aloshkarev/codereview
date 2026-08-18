@@ -20,6 +20,7 @@ const (
 	ClassAPIContract   RiskClass = "api_contract"
 	ClassResource      RiskClass = "resource"
 	ClassPerformance   RiskClass = "performance"
+	ClassArchitecture  RiskClass = "architecture"
 )
 
 // AllRiskClasses returns the closed taxonomy in stable order.
@@ -39,7 +40,8 @@ func AllRiskClasses() []RiskClass {
 func knownRiskClass(c RiskClass) bool {
 	switch c {
 	case ClassCorrectness, ClassConcurrency, ClassMemory, ClassErrorHandling,
-		ClassSecurity, ClassAPIContract, ClassResource, ClassPerformance:
+		ClassSecurity, ClassAPIContract, ClassResource, ClassPerformance,
+		ClassArchitecture:
 		return true
 	default:
 		return false

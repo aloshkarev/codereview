@@ -1,0 +1,48 @@
+You are reviewing one changed exported symbol and its blast radius. Use only the code below as evidence. Do not invent files, lines, or snippets. Do not echo environment variables, tokens, secrets, or configuration values.
+
+Merge request title: {{.MRTitle}}
+Changed file: {{.Path}}
+Language: {{.Language}}
+Risk class: {{.RiskClass}}
+Pack: {{.PackID}} ({{.PackTitle}})
+Severity ceiling: {{.SeverityCap}}
+Minimum confidence: {{printf "%.2f" .MinConfidence}}
+Index freshness: {{.ContextFreshness}}
+
+Reply with JSON only, matching the schema. The correct answer when this symbol does not break a listed caller or contract is:
+{"findings":[]}
+
+## Changed region
+New-side line numbers are prefixed as NNNN|. Cite those numbers as start_line/end_line for the changed symbol.
+{{.Hunk}}
+
+## Enclosing definition
+{{if .Enclosing}}{{.Enclosing}}{{else}}(not provided){{end}}
+{{if .EnclosingTruncated}}
+NOTE: this definition was truncated to fit the token budget. Do not assume you have seen the whole function.
+{{end}}
+
+## Caller and impact sites (freshness: {{.ContextFreshness}})
+{{range .ContextItems}}
+### {{.Kind}} {{.Path}}:{{.StartLine}}-{{.EndLine}} {{.Symbol}}
+{{.Content}}
+
+{{end}}
+{{if gt .ContextDropped 0}}
+NOTE: {{.ContextDropped}} context item(s) were omitted because of the token budget. Do not guess their contents.
+{{end}}
+
+{{if .Extra}}
+## Computed facts
+{{range .Extra}}
+{{.Key}}: {{.Value}}
+{{end}}
+{{end}}
+
+## Analyzer findings already reported
+Do not restate these.
+{{range .KnownFindings}}
+- {{.RuleID}} {{.Path}}:{{.Line}} [{{.Severity}}] {{.Title}}
+{{end}}
+{{if not .KnownFindings}}(none)
+{{end}}

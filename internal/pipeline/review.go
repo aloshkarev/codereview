@@ -92,6 +92,7 @@ type reviewJob struct {
 	known []model.Finding
 	title string
 	root  string
+	extra map[string]string
 }
 
 type passResult struct {
@@ -360,6 +361,7 @@ func (r *Review) runPass(ctx context.Context, job reviewJob) ([]model.Finding, P
 		BudgetTokens:  r.maxTokens,
 		KnownFindings: job.known,
 		MRTitle:       job.title,
+		Extra:         job.extra,
 	})
 	if err != nil {
 		rec.Outcome = OutcomeError

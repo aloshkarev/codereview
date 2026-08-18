@@ -52,6 +52,9 @@ const (
 	ReasonDedupLLM                          = "dedup_llm"
 	ReasonConfidenceBelowFloor              = "confidence_below_floor"
 	ReasonConfidenceBelowFloorUnconstrained = "confidence_below_floor_unconstrained"
+	ReasonCallerSiteNotInIndex              = "caller_site_not_in_index"
+	ReasonLayerEdgeNotFound                 = "layer_edge_not_found"
+	ReasonUnfalsifiableClaim                = "unfalsifiable_claim"
 )
 
 type GroundingResult struct {
@@ -98,6 +101,21 @@ func (r OSFileReader) ReadFile(path string) ([]byte, error) {
 		return nil, fmt.Errorf("pipeline: read %s: %w", path, err)
 	}
 	return b, nil
+}
+
+func allowsOutOfChangeSet(f model.Finding, cs *model.ChangeSet, req rules.EvidenceReq) bool {
+	if req.PrimaryOnChangedLine {
+		return false
+	}
+	if cs == nil {
+		return false
+	}
+	for _, sp := range f.Evidence {
+		if _, ok := cs.FileByNewPath(sp.Path); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func inRoot(rel string) bool {
@@ -172,7 +190,9 @@ func CheckGrounding(f model.Finding, files FileReader, cs *model.ChangeSet, req 
 	}
 	fc, inChange := cs.FileByNewPath(f.Path)
 	if !inChange {
-		add(ReasonPathNotInChangeSet)
+		if !allowsOutOfChangeSet(f, cs, req) {
+			add(ReasonPathNotInChangeSet)
+		}
 	}
 
 	if req.RequireHotPathReason && strings.TrimSpace(f.Description) == "" {

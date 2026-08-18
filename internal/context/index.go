@@ -491,6 +491,40 @@ func (i *Index) fileStale(rel string) bool {
 	return info.ModTime().After(indexed)
 }
 
+// Freshness reports the worst label for the given relative paths.
+// Unindexed paths are unknown. Non-empty Diagnostics make the index
+// at least partial: a truncated walk must not look fresh.
+func (i *Index) Freshness(paths []string) Freshness {
+	if i == nil {
+		return FreshnessUnknown
+	}
+	worst := FreshnessFresh
+	if len(i.Diagnostics) > 0 {
+		worst = FreshnessPartial
+	}
+	considered, missing := 0, 0
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		considered++
+		if _, ok := i.mtimes[p]; !ok {
+			missing++
+			continue
+		}
+		if i.fileStale(p) {
+			worst = WorseFreshness(worst, FreshnessStale)
+		}
+	}
+	if considered > 0 && missing == considered {
+		return WorseFreshness(worst, FreshnessUnknown)
+	}
+	if missing > 0 {
+		worst = WorseFreshness(worst, FreshnessUnknown)
+	}
+	return worst
+}
+
 func displayPath(root, path string) string {
 	rel, err := filepath.Rel(root, path)
 	if err != nil {

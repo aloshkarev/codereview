@@ -1,0 +1,17 @@
+{
+  "id": "architecture",
+  "version": "1",
+  "risk_class": "architecture",
+  "title": "Architectural impact over the blast radius",
+  "language_agnostic": true,
+  "role": "architecture",
+  "severity_cap": "major",
+  "evidence": {
+    "require_span": true,
+    "span_must_match_file": true,
+    "primary_on_changed_line": false,
+    "min_confidence": 0.6,
+    "min_spans": 2,
+    "require_caller_site": true
+  }
+}

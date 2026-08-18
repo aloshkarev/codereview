@@ -204,7 +204,7 @@ func TestEveryPackSchemaIsSupportedAndAcceptsEmptyFindings(t *testing.T) {
 func TestEveryPackHasEvidenceRequirements(t *testing.T) {
 	reg := mustLoad(t)
 	twoSite := map[string]struct{}{
-		"security": {}, "api_contract": {},
+		"security": {}, "api_contract": {}, "architecture": {},
 		"concurrency": {}, "concurrency.go": {}, "concurrency.rust": {},
 	}
 	for _, id := range reg.IDs() {
@@ -237,6 +237,10 @@ func TestEveryPackHasEvidenceRequirements(t *testing.T) {
 	api, ok := reg.Pack("api_contract")
 	if !ok || !api.Evidence.RequireCallerSite {
 		t.Error("api_contract pack must require a caller site")
+	}
+	arch, ok := reg.Pack("architecture")
+	if !ok || !arch.Evidence.RequireCallerSite || arch.Evidence.MinSpans < 2 || arch.Evidence.PrimaryOnChangedLine {
+		t.Error("architecture pack must require two spans including a caller, with primary not forced onto a changed line")
 	}
 	perf, ok := reg.Pack("performance")
 	if !ok || !perf.Evidence.RequireHotPathReason {
