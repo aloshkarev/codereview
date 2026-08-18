@@ -4,7 +4,9 @@ import (
 	gocontext "context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
@@ -20,6 +22,17 @@ import (
 const (
 	defaultMCPStartupTimeout = 15 * time.Second
 	defaultMCPCallTimeout    = 30 * time.Second
+
+	// mcpTerminateDuration is how long CommandTransport waits after closing
+	// stdin (and again after SIGTERM) before escalating. The SDK default is
+	// 5s per wait; failed-handshake Close runs on Fetch's return path, so
+	// that default would outlive a cancelled caller by seconds. 400ms is
+	// enough for a well-behaved child to exit after stdin close or SIGTERM,
+	// and short enough that a cancelled review job is not delayed by the
+	// SDK default. Not configurable: this is process-teardown grace, not
+	// an operator handshake/call timeout, and a new overlay field would
+	// expand the Task 1 pointer-timeout contract without a product need.
+	mcpTerminateDuration = 400 * time.Millisecond
 )
 
 // MCPToolMapping is the CodeCortex-shaped default kind→tool table.
@@ -56,6 +69,12 @@ type mcpProvider struct {
 
 	newTransport func() mcp.Transport
 
+	// mu guards session, client, and closed. Handshake (Connect) runs while
+	// holding mu, so concurrent first Fetch calls and Close queue behind
+	// min(caller, startupTimeout). CallTool runs without mu after a session
+	// exists. Holding the lock across the I/O wait was kept instead of
+	// single-flight without it: session assignment stays exclusive, and MCP
+	// is optional so startup queueing is acceptable.
 	mu      sync.Mutex
 	client  *mcp.Client
 	session *mcp.ClientSession
@@ -95,11 +114,7 @@ func NewMCP(cfg config.ContextProvider, log *slog.Logger, opts ...MCPOption) (Pr
 	} else if cfg.Timeout > 0 {
 		p.callTimeout = time.Duration(cfg.Timeout)
 	}
-	for _, v := range cfg.Env {
-		if v != "" {
-			p.secrets = append(p.secrets, v)
-		}
-	}
+	p.secrets = envSecrets(cfg.Env)
 	for _, opt := range opts {
 		opt(p)
 	}
@@ -117,7 +132,10 @@ func NewMCP(cfg config.ContextProvider, log *slog.Logger, opts ...MCPOption) (Pr
 			return nil, fmt.Errorf("mcp provider %s: command: must not be empty", cfg.Name)
 		}
 		p.newTransport = func() mcp.Transport {
-			return &mcp.CommandTransport{Command: mcpCommand(cfg)}
+			return &mcp.CommandTransport{
+				Command:           mcpCommand(cfg),
+				TerminateDuration: mcpTerminateDuration,
+			}
 		}
 	}
 	return p, nil
@@ -131,9 +149,20 @@ func copyDefaultMapping() map[Kind]string {
 	return out
 }
 
+func envSecrets(env map[string]string) []string {
+	var out []string
+	for _, v := range env {
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 func mcpCommand(cfg config.ContextProvider) *exec.Cmd {
 	cmd := exec.Command(cfg.Command, cfg.Args...)
 	cmd.Dir = cfg.WorkDir
+	secrets := envSecrets(cfg.Env)
 	if len(cfg.Env) > 0 {
 		env := os.Environ()
 		for k, v := range cfg.Env {
@@ -141,7 +170,28 @@ func mcpCommand(cfg config.ContextProvider) *exec.Cmd {
 		}
 		cmd.Env = env
 	}
+	// Discard after redaction so CI logs never inherit subprocess output
+	// that may contain env tokens. Operators debug the MCP server itself.
+	cmd.Stderr = &redactingWriter{w: io.Discard, secrets: secrets}
 	return cmd
+}
+
+type redactingWriter struct {
+	w       io.Writer
+	secrets []string
+}
+
+func (w *redactingWriter) Write(p []byte) (int, error) {
+	s := string(p)
+	for _, secret := range w.secrets {
+		if secret != "" {
+			s = strings.ReplaceAll(s, secret, "[redacted]")
+		}
+	}
+	if _, err := io.WriteString(w.w, s); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 func (p *mcpProvider) Name() string { return p.name }
@@ -190,6 +240,9 @@ func (p *mcpProvider) Fetch(ctx gocontext.Context, req Request) (Pack, error) {
 	for i := range items {
 		items[i].Provider = p.name
 		items[i].Kind = req.Kind
+		items[i].Path = p.redact(items[i].Path)
+		items[i].Symbol = p.redact(items[i].Symbol)
+		items[i].Content = p.redact(items[i].Content)
 	}
 	var tokens int
 	items, tokens = PackItems(items, req.BudgetTokens)
@@ -212,10 +265,7 @@ func (p *mcpProvider) callTool(ctx gocontext.Context, session *mcp.ClientSession
 		Name:      tool,
 		Arguments: argsFrom(req),
 	})
-	if err != nil {
-		return nil, fmt.Errorf("call tool %s: %w", tool, err)
-	}
-	return res, nil
+	return res, err
 }
 
 func (p *mcpProvider) Close() error {
@@ -260,13 +310,19 @@ func (p *mcpProvider) reconnect(ctx gocontext.Context) (*mcp.ClientSession, erro
 	if p.closed {
 		return nil, fmt.Errorf("provider closed")
 	}
+	var closeErr error
 	if p.session != nil {
-		if err := p.session.Close(); err != nil {
-			// Session is already broken; Close is best-effort before reconnect.
-		}
+		closeErr = p.session.Close()
 		p.session = nil
+		if closeErr != nil {
+			p.log.Debug("mcp previous session close", "provider", p.name, "err", p.redact(closeErr.Error()))
+		}
 	}
-	return p.connectLocked(ctx)
+	session, err := p.connectLocked(ctx)
+	if err != nil && closeErr != nil {
+		return nil, fmt.Errorf("close previous session: %s: %w", p.redact(closeErr.Error()), err)
+	}
+	return session, err
 }
 
 func (p *mcpProvider) connectLocked(ctx gocontext.Context) (*mcp.ClientSession, error) {
@@ -307,7 +363,10 @@ func (p *mcpProvider) redact(s string) string {
 }
 
 func isBrokenSession(err error) bool {
-	return errors.Is(err, mcp.ErrConnectionClosed)
+	return errors.Is(err, mcp.ErrConnectionClosed) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, net.ErrClosed)
 }
 
 func argsFrom(req Request) map[string]any {

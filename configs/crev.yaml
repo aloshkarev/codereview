@@ -158,7 +158,8 @@ context:
     # tools is a deny-by-default allowlist; a mapping entry must name a tool on it.
     # startup_timeout covers handshake; call_timeout covers each tool call.
     # timeout is the fallback per-call budget when call_timeout is omitted.
-    # env values may carry tokens and are never written to notes or logs.
+    # env values may carry tokens; they are redacted from notes, logs, pack
+    # item strings, and child stderr.
     - type: mcp
       name: codecortex
       command: cortex
