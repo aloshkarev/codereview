@@ -26,7 +26,7 @@ type ruffIssue struct {
 
 func Ruff(stdout, stderr []byte, req analyzers.Request) ([]model.Finding, error) {
 	var issues []ruffIssue
-	if err := json.Unmarshal(payload(stdout, stderr), &issues); err != nil {
+	if err := json.Unmarshal(payload(stdout, stderr, preferStdout), &issues); err != nil {
 		return nil, wrapFormat("ruff", err)
 	}
 	out := make([]model.Finding, 0, len(issues))

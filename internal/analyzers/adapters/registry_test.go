@@ -20,6 +20,8 @@ func TestRegistryKeys(t *testing.T) {
 		"clang-tidy-text",
 		"cppcheck-xml",
 		"format-diff",
+		"clang-format-diff",
+		"rustfmt-diff",
 	}
 	for _, k := range want {
 		if _, ok := reg[k]; !ok {
@@ -45,6 +47,36 @@ func TestRegistryFormatDiffUsesGenericTool(t *testing.T) {
 	}
 	if got[0].RuleID != "format.format" {
 		t.Errorf("Registry format-diff RuleID = %q, want format.format", got[0].RuleID)
+	}
+
+	clangParse, ok := Registry()["clang-format-diff"]
+	if !ok {
+		t.Fatal("Registry missing clang-format-diff")
+	}
+	clangGot := parseOrFatal(t, clangParse, fixture(t, "clang-format.diff"), nil)
+	if len(clangGot) == 0 {
+		t.Fatal("clang-format-diff: no findings")
+	}
+	if clangGot[0].Tool != "clang-format" {
+		t.Errorf("clang-format-diff Tool = %q, want clang-format", clangGot[0].Tool)
+	}
+	if clangGot[0].RuleID != "clang-format.format" {
+		t.Errorf("clang-format-diff RuleID = %q, want clang-format.format", clangGot[0].RuleID)
+	}
+
+	rustParse, ok := Registry()["rustfmt-diff"]
+	if !ok {
+		t.Fatal("Registry missing rustfmt-diff")
+	}
+	rustGot := parseOrFatal(t, rustParse, fixture(t, "rustfmt.diff"), nil)
+	if len(rustGot) == 0 {
+		t.Fatal("rustfmt-diff: no findings")
+	}
+	if rustGot[0].Tool != "rustfmt" {
+		t.Errorf("rustfmt-diff Tool = %q, want rustfmt", rustGot[0].Tool)
+	}
+	if rustGot[0].RuleID != "rustfmt.format" {
+		t.Errorf("rustfmt-diff RuleID = %q, want rustfmt.format", rustGot[0].RuleID)
 	}
 }
 

@@ -36,7 +36,7 @@ type rustcSpan struct {
 }
 
 func Clippy(stdout, stderr []byte, req analyzers.Request) ([]model.Finding, error) {
-	data := payload(stdout, stderr)
+	data := payload(stdout, stderr, preferStdout)
 	var out []model.Finding
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	sc.Buffer(nil, 1<<20)

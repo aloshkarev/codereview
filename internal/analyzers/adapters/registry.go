@@ -18,11 +18,13 @@ func Registry() analyzers.ParserRegistry {
 		"clang-tidy-text":    ClangTidy,
 		"cppcheck-xml":       Cppcheck,
 		"format-diff":        FormatDiff("format"),
+		"clang-format-diff":  FormatDiff("clang-format"),
+		"rustfmt-diff":       FormatDiff("rustfmt"),
 	}
 }
 
 func ParseSARIF(stdout, stderr []byte, req analyzers.Request) ([]model.Finding, error) {
-	doc, err := sarif.Decode(payload(stdout, stderr))
+	doc, err := sarif.Decode(payload(stdout, stderr, preferStdout))
 	if err != nil {
 		return nil, err
 	}

@@ -58,7 +58,7 @@ func TestRelativizePath(t *testing.T) {
 		{"/tmp/crev-repo/./src/app.py", "src/app.py", false},
 		{"/usr/include/stdio.h", "", true},
 		{"/tmp/crev-repo/../other/x.go", "", true},
-		{"../outside.go", "../outside.go", false},
+		{"../outside.go", "", true},
 	}
 	for _, tc := range cases {
 		got, ok := relativizePath(tc.in, root)

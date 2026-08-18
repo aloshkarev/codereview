@@ -54,7 +54,7 @@ analyzers:
     command: clang-format
     args: ["--dry-run", "--Werror", "{{.Files}}"]
     languages: ["c", "cpp"]
-    format: format-diff
+    format: clang-format-diff
     timeout: 60s
     optional: true
     env: []
@@ -81,7 +81,7 @@ analyzers:
     command: rustfmt
     args: ["--check", "--emit", "stdout", "{{.Files}}"]
     languages: ["rust"]
-    format: format-diff
+    format: rustfmt-diff
     timeout: 60s
     optional: true
     env: []

@@ -26,7 +26,7 @@ type golangciIssue struct {
 
 func GolangCILint(stdout, stderr []byte, req analyzers.Request) ([]model.Finding, error) {
 	var report golangciReport
-	if err := json.Unmarshal(payload(stdout, stderr), &report); err != nil {
+	if err := json.Unmarshal(payload(stdout, stderr, preferStdout), &report); err != nil {
 		return nil, wrapFormat("golangci-lint", err)
 	}
 	out := make([]model.Finding, 0, len(report.Issues))

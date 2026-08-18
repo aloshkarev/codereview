@@ -11,16 +11,14 @@ import (
 
 // FormatDiff returns a parser that turns a unified formatting diff into one
 // finding per hunk. The closed-over tool name becomes Finding.Tool and the
-// rule id <tool>.format. Registry() binds this to the generic name "format";
-// callers that need clang-format vs rustfmt to be distinguishable must call
-// FormatDiff with the analyzer name, because ParserRegistry is keyed by format
-// and FromConfig cannot disambiguate two analyzers that share format-diff.
+// rule id <tool>.format. Registry() binds clang-format-diff / rustfmt-diff to
+// the real tool names and keeps format-diff as the generic fallback.
 func FormatDiff(tool string) analyzers.OutputParser {
 	if tool == "" {
 		tool = "format"
 	}
 	return func(stdout, stderr []byte, req analyzers.Request) ([]model.Finding, error) {
-		data := payload(stdout, stderr)
+		data := payload(stdout, stderr, preferStdout)
 		files, err := gitdiff.ParseUnified(bytes.NewReader(data))
 		if err != nil {
 			return nil, wrapFormat("format-diff", err)

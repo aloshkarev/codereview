@@ -2,6 +2,7 @@ package adapters
 
 import (
 	"encoding/xml"
+	"log/slog"
 
 	"gitlab.local/tools/codereview/internal/analyzers"
 	"gitlab.local/tools/codereview/internal/model"
@@ -35,18 +36,19 @@ type cppcheckLocation struct {
 }
 
 func Cppcheck(stdout, stderr []byte, req analyzers.Request) ([]model.Finding, error) {
-	data := payload(stdout, stderr)
+	data := payload(stdout, stderr, preferStderr)
 	errors, err := decodeCppcheck(data)
 	if err != nil {
 		return nil, wrapFormat("cppcheck", err)
 	}
 	out := make([]model.Finding, 0, len(errors))
 	for _, e := range errors {
-		path, line := "", 0
-		if len(e.Locations) > 0 {
-			path = e.Locations[0].File
-			line = e.Locations[0].Line
+		if len(e.Locations) == 0 {
+			slog.Default().Debug("dropping cppcheck error with no location", "id", e.ID)
+			continue
 		}
+		path := e.Locations[0].File
+		line := e.Locations[0].Line
 		msg := e.Verbose
 		if msg == "" {
 			msg = e.Msg

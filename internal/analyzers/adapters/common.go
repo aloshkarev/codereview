@@ -39,11 +39,25 @@ type findingOpts struct {
 	Req        analyzers.Request
 }
 
-func payload(stdout, stderr []byte) []byte {
-	if len(bytes.TrimSpace(stdout)) > 0 {
-		return stdout
+// payloadStream names which of stdout/stderr holds the machine-readable
+// report. The other stream is used only when the preferred one is empty.
+// Never parse both: a silent second attempt hides a misconfigured tool.
+type payloadStream int
+
+const (
+	preferStdout payloadStream = iota
+	preferStderr
+)
+
+func payload(stdout, stderr []byte, prefer payloadStream) []byte {
+	primary, fallback := stdout, stderr
+	if prefer == preferStderr {
+		primary, fallback = stderr, stdout
 	}
-	return stderr
+	if len(bytes.TrimSpace(primary)) > 0 {
+		return primary
+	}
+	return fallback
 }
 
 func slugRuleID(s string) string {
@@ -102,6 +116,10 @@ func relativizePath(p, repoRoot string) (string, bool) {
 	}
 	p = filepath.ToSlash(p)
 	p = strings.TrimPrefix(p, "./")
+	if p == ".." || strings.HasPrefix(p, "../") {
+		slog.Default().Debug("dropping finding outside repository root", "path", p, "root", repoRoot)
+		return "", false
+	}
 	return p, true
 }
 

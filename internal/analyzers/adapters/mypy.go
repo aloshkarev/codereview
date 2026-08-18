@@ -21,7 +21,7 @@ type mypyIssue struct {
 }
 
 func Mypy(stdout, stderr []byte, req analyzers.Request) ([]model.Finding, error) {
-	data := payload(stdout, stderr)
+	data := payload(stdout, stderr, preferStdout)
 	var out []model.Finding
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	for sc.Scan() {
