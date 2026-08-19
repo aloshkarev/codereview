@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"sort"
 	"strings"
@@ -36,6 +37,7 @@ type Config struct {
 	Publish   Publish    `yaml:"publish"`
 	Store     Store      `yaml:"store"`
 	Log       Log        `yaml:"log"`
+	Server    Server     `yaml:"server"`
 }
 
 type GitLab struct {
@@ -173,6 +175,12 @@ const (
 	DefaultArchitecturePassTimeout  = 90 * time.Second
 	DefaultStoreBusyTimeout         = 5 * time.Second
 	DefaultStorePruneMaxAge         = 720 * time.Hour
+	DefaultServerAddr               = ":8080"
+	DefaultServerSecretEnv          = "CREV_WEBHOOK_SECRET"
+	DefaultServerWorkers            = 2
+	DefaultServerQueueSize          = 32
+	DefaultServerShutdownGrace      = 60 * time.Second
+	DefaultServerJobTimeout         = 10 * time.Minute
 )
 
 func (t TriageConfig) PassCap() int {
@@ -427,6 +435,62 @@ func (s Store) PruneAge() time.Duration {
 	return time.Duration(*s.Prune.MaxAge)
 }
 
+// Server is the T21 overlay for `crev serve`. Pointers preserve omitted vs
+// explicit zero (Task 10): workers: 0, queue_size: 0, shutdown_grace: 0s
+// and job_timeout: 0s are rejected. Omitted values use the DefaultServer*
+// constants. The webhook secret is never stored here; secret_token_env
+// names the environment variable that holds it.
+type Server struct {
+	Addr           string    `yaml:"addr"`
+	SecretTokenEnv string    `yaml:"secret_token_env"`
+	Workers        *int      `yaml:"workers"`
+	QueueSize      *int      `yaml:"queue_size"`
+	ShutdownGrace  *Duration `yaml:"shutdown_grace"`
+	JobTimeout     *Duration `yaml:"job_timeout"`
+}
+
+func (s Server) ListenAddr() string {
+	if s.Addr == "" {
+		return DefaultServerAddr
+	}
+	return s.Addr
+}
+
+func (s Server) SecretEnv() string {
+	if s.SecretTokenEnv == "" {
+		return DefaultServerSecretEnv
+	}
+	return s.SecretTokenEnv
+}
+
+func (s Server) WorkerCount() int {
+	if s.Workers == nil {
+		return DefaultServerWorkers
+	}
+	return *s.Workers
+}
+
+func (s Server) QueueCap() int {
+	if s.QueueSize == nil {
+		return DefaultServerQueueSize
+	}
+	return *s.QueueSize
+}
+
+func (s Server) Grace() time.Duration {
+	if s.ShutdownGrace == nil {
+		return DefaultServerShutdownGrace
+	}
+	return time.Duration(*s.ShutdownGrace)
+}
+
+func (s Server) Timeout() time.Duration {
+	if s.JobTimeout == nil {
+		return DefaultServerJobTimeout
+	}
+	return time.Duration(*s.JobTimeout)
+}
+
 type Log struct {
 	Level  string `yaml:"level"`
 	Format string `yaml:"format"`
@@ -666,6 +730,9 @@ func (c *Config) Validate() error {
 	if err := c.validateStore(); err != nil {
 		return err
 	}
+	if err := c.validateServer(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -700,6 +767,27 @@ func (c *Config) validateStore() error {
 	}
 	if c.Store.Prune.MaxAge != nil && *c.Store.Prune.MaxAge <= 0 {
 		return fmt.Errorf("store.prune.max_age: must be positive")
+	}
+	return nil
+}
+
+func (c *Config) validateServer() error {
+	if c.Server.Addr != "" {
+		if _, _, err := net.SplitHostPort(c.Server.Addr); err != nil {
+			return fmt.Errorf("server.addr: must be a host:port address")
+		}
+	}
+	if c.Server.Workers != nil && *c.Server.Workers <= 0 {
+		return fmt.Errorf("server.workers: must be positive")
+	}
+	if c.Server.QueueSize != nil && *c.Server.QueueSize <= 0 {
+		return fmt.Errorf("server.queue_size: must be positive")
+	}
+	if c.Server.ShutdownGrace != nil && *c.Server.ShutdownGrace <= 0 {
+		return fmt.Errorf("server.shutdown_grace: must be positive")
+	}
+	if c.Server.JobTimeout != nil && *c.Server.JobTimeout <= 0 {
+		return fmt.Errorf("server.job_timeout: must be positive")
 	}
 	return nil
 }

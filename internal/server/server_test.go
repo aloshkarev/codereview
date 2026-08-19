@@ -1,0 +1,327 @@
+package server
+
+import (
+	"context"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"gitlab.local/tools/codereview/internal/config"
+	"gitlab.local/tools/codereview/internal/model"
+	"gitlab.local/tools/codereview/internal/store"
+)
+
+func tempStoreConfig(t *testing.T) *config.Config {
+	t.Helper()
+	cfg := config.Default()
+	cfg.Store.Path = filepath.Join(t.TempDir(), "state.db")
+	age := config.Duration(time.Hour)
+	cfg.Store.Prune.MaxAge = &age
+	return &cfg
+}
+
+func openSameStore(t *testing.T, path string) *store.Store {
+	t.Helper()
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func seedPublished(t *testing.T, st *store.Store, project string, iid int) {
+	t.Helper()
+	f := model.Finding{
+		RuleID:      "r",
+		Path:        "a.go",
+		Line:        1,
+		Severity:    model.SeverityInfo,
+		Title:       "t",
+		Fingerprint: model.ComputeFingerprint("r", "a.go", project),
+	}
+	err := st.RecordPublished(context.Background(), store.PublishedFinding{
+		Fingerprint:  f.Fingerprint,
+		ProjectPath:  project,
+		MRIID:        iid,
+		DiscussionID: "d1",
+		NoteID:       1,
+		Path:         f.Path,
+		Line:         f.Line,
+		Severity:     f.Severity,
+		HeadSHA:      "h",
+		Status:       store.StatusPublished,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustClosed(t *testing.T, st *store.Store, project string, iid int) bool {
+	t.Helper()
+	closed, err := st.Closed(context.Background(), project, iid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return closed
+}
+
+func TestCloseMarksMergeRequestClosed(t *testing.T) {
+	appCfg := tempStoreConfig(t)
+	st := openSameStore(t, appCfg.Store.Path)
+	seedPublished(t, st, "g/p", 8)
+
+	rec := &jobRecorder{}
+	t.Setenv("CREV_WEBHOOK_SECRET", testSecret)
+	s, err := New(Config{
+		Addr:           "127.0.0.1:0",
+		SecretTokenEnv: "CREV_WEBHOOK_SECRET",
+		Workers:        1,
+		QueueSize:      4,
+		ShutdownGrace:  2 * time.Second,
+		JobTimeout:     5 * time.Second,
+	}, appCfg, rec.run, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	resp := postWebhook(s.Handler(), testSecret, mrPayload("close", "g/p", 8, "sha-close"))
+	if resp.Code != 200 {
+		t.Fatalf("status = %d", resp.Code)
+	}
+	waitNoJobs(t, rec)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if mustClosed(t, st, "g/p", 8) {
+			rows, err := st.PublishedFor(context.Background(), "g/p", 8)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 {
+				t.Fatalf("close pruned an MR still inside max_age: %d rows", len(rows))
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("close did not mark the merge request closed")
+}
+
+func TestPruneExpiredNeverDeletesOpenMergeRequest(t *testing.T) {
+	appCfg := tempStoreConfig(t)
+	age := config.Duration(time.Second)
+	appCfg.Store.Prune.MaxAge = &age
+	st := openSameStore(t, appCfg.Store.Path)
+	seedPublished(t, st, "open/p", 1)
+	seedPublished(t, st, "closed/p", 2)
+
+	rec := &jobRecorder{}
+	t.Setenv("CREV_WEBHOOK_SECRET", testSecret)
+	s, err := New(Config{
+		Addr:           "127.0.0.1:0",
+		SecretTokenEnv: "CREV_WEBHOOK_SECRET",
+		Workers:        1,
+		QueueSize:      4,
+		ShutdownGrace:  2 * time.Second,
+		JobTimeout:     5 * time.Second,
+		PruneInterval:  200 * time.Millisecond,
+	}, appCfg, rec.run, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	if postWebhook(s.Handler(), testSecret, mrPayload("close", "closed/p", 2, "sha-c")).Code != 200 {
+		t.Fatal("close closed/p")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !mustClosed(t, st, "closed/p", 2) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !mustClosed(t, st, "closed/p", 2) {
+		t.Fatal("close did not mark closed/p")
+	}
+
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		closedRows, err := st.PublishedFor(context.Background(), "closed/p", 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		openRows, err := st.PublishedFor(context.Background(), "open/p", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(openRows) != 1 {
+			t.Fatal("open merge request was pruned")
+		}
+		if len(closedRows) == 0 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("expired closed merge request was not pruned")
+}
+
+func TestCloseWaitsForInFlightReviewBeforeMarkClosed(t *testing.T) {
+	appCfg := tempStoreConfig(t)
+	st := openSameStore(t, appCfg.Store.Path)
+
+	release := make(chan struct{})
+	inFlight := make(chan struct{})
+	var claimed sync.WaitGroup
+	claimed.Add(1)
+	runner := func(ctx context.Context, project string, iid int) error {
+		_, err := st.DecideAndClaim(ctx, store.DecideInput{
+			ProjectPath: project,
+			MRIID:       iid,
+			HeadSHA:     "head",
+			Findings: []model.Finding{{
+				RuleID:      "r",
+				Path:        "a.go",
+				Line:        1,
+				Severity:    model.SeverityInfo,
+				Title:       "t",
+				Fingerprint: model.ComputeFingerprint("r", "a.go", "claim-race"),
+			}},
+		})
+		if err != nil {
+			return err
+		}
+		claimed.Done()
+		close(inFlight)
+		<-release
+		return nil
+	}
+	t.Setenv("CREV_WEBHOOK_SECRET", testSecret)
+	s, err := New(Config{
+		Addr:           "127.0.0.1:0",
+		SecretTokenEnv: "CREV_WEBHOOK_SECRET",
+		Workers:        1,
+		QueueSize:      4,
+		ShutdownGrace:  2 * time.Second,
+		JobTimeout:     5 * time.Second,
+	}, appCfg, runner, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	if postWebhook(s.Handler(), testSecret, mrPayload("open", "g/p", 3, "sha-open")).Code != 200 {
+		t.Fatal("open")
+	}
+	select {
+	case <-inFlight:
+	case <-time.After(2 * time.Second):
+		t.Fatal("review never claimed")
+	}
+
+	closedCh := make(chan int, 1)
+	go func() {
+		resp := postWebhook(s.Handler(), testSecret, mrPayload("close", "g/p", 3, "sha-close"))
+		closedCh <- resp.Code
+	}()
+	select {
+	case code := <-closedCh:
+		if code != 200 {
+			t.Fatalf("close status = %d", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("close handler blocked on the in-flight review")
+	}
+	time.Sleep(50 * time.Millisecond)
+	rows, err := st.PublishedFor(context.Background(), "g/p", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Status != store.StatusClaimed {
+		t.Fatalf("claim lost while review in flight: %+v", rows)
+	}
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		closed, err := st.Closed(context.Background(), "g/p", 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if closed {
+			rows, err := st.PublishedFor(context.Background(), "g/p", 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 {
+				t.Fatalf("prune deleted the claim: %d rows", len(rows))
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("close never marked the MR closed after the review finished")
+}
+
+func TestNewRejectsNonPositiveWorkersAndQueue(t *testing.T) {
+	t.Setenv("CREV_WEBHOOK_SECRET", testSecret)
+	base := Config{
+		Addr:           "127.0.0.1:0",
+		SecretTokenEnv: "CREV_WEBHOOK_SECRET",
+		Workers:        1,
+		QueueSize:      1,
+		ShutdownGrace:  time.Second,
+		JobTimeout:     time.Second,
+	}
+	cfg := base
+	cfg.Workers = 0
+	if _, err := New(cfg, disabledStore(t), nopRunner, testLogger()); err == nil {
+		t.Fatal("workers 0 accepted")
+	}
+	cfg = base
+	cfg.QueueSize = 0
+	if _, err := New(cfg, disabledStore(t), nopRunner, testLogger()); err == nil {
+		t.Fatal("queue 0 accepted")
+	}
+	cfg = base
+	cfg.ShutdownGrace = 0
+	if _, err := New(cfg, disabledStore(t), nopRunner, testLogger()); err == nil {
+		t.Fatal("grace 0 accepted")
+	}
+	cfg = base
+	cfg.Addr = "not-an-address"
+	if _, err := New(cfg, disabledStore(t), nopRunner, testLogger()); err == nil {
+		t.Fatal("bad addr accepted")
+	}
+}
+
+func nopRunner(context.Context, string, int) error { return nil }
+
+func TestReopenClearsClosedFlag(t *testing.T) {
+	appCfg := tempStoreConfig(t)
+	st := openSameStore(t, appCfg.Store.Path)
+	seedPublished(t, st, "g/p", 4)
+	if err := st.MarkClosed(context.Background(), "g/p", 4); err != nil {
+		t.Fatal(err)
+	}
+	rec := &jobRecorder{}
+	t.Setenv("CREV_WEBHOOK_SECRET", testSecret)
+	s, err := New(Config{
+		Addr:           "127.0.0.1:0",
+		SecretTokenEnv: "CREV_WEBHOOK_SECRET",
+		Workers:        1,
+		QueueSize:      4,
+		ShutdownGrace:  2 * time.Second,
+		JobTimeout:     5 * time.Second,
+	}, appCfg, rec.run, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if postWebhook(s.Handler(), testSecret, mrPayload("reopen", "g/p", 4, "sha-reopen")).Code != 200 {
+		t.Fatal("reopen")
+	}
+	waitJobs(t, rec, 1)
+	if mustClosed(t, st, "g/p", 4) {
+		t.Fatal("reopen left the merge request marked closed")
+	}
+}

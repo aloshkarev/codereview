@@ -344,6 +344,20 @@ store:
   prune:
     max_age: 720h
 
+# Webhook listener (`crev serve`). The secret is never stored here:
+# secret_token_env names the environment variable. An empty value is a
+# startup error, not a warning. Pointers: omitted workers/queue_size use
+# 2 / 32; explicit 0 is rejected. omitted shutdown_grace is 60s; omitted
+# job_timeout is 10m; explicit 0s is rejected. ReadHeaderTimeout is set
+# in process and is not configurable here.
+server:
+  addr: ":8080"
+  secret_token_env: CREV_WEBHOOK_SECRET
+  workers: 2
+  queue_size: 32
+  shutdown_grace: 60s
+  job_timeout: 10m
+
 log:
   level: info
   format: text

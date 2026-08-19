@@ -7,6 +7,42 @@ import (
 	"time"
 )
 
+func (s *Store) MarkOpen(ctx context.Context, projectPath string, mrIID int) error {
+	now := time.Now().Unix()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: mark open begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.ensureMR(ctx, tx, projectPath, mrIID, now); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
+UPDATE merge_requests SET closed = 0, closed_at = NULL WHERE project_path = ? AND mr_iid = ?
+`, projectPath, mrIID)
+	if err != nil {
+		return fmt.Errorf("store: mark open: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: mark open commit: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) Closed(ctx context.Context, projectPath string, mrIID int) (bool, error) {
+	var closed int
+	err := s.db.QueryRowContext(ctx, `
+SELECT closed FROM merge_requests WHERE project_path = ? AND mr_iid = ?
+`, projectPath, mrIID).Scan(&closed)
+	if err == sql.ErrNoRows {
+		return false, fmt.Errorf("store: closed: unknown merge request %s!%d", projectPath, mrIID)
+	}
+	if err != nil {
+		return false, fmt.Errorf("store: closed: %w", err)
+	}
+	return closed != 0, nil
+}
+
 func (s *Store) MarkClosed(ctx context.Context, projectPath string, mrIID int) error {
 	now := time.Now().Unix()
 	tx, err := s.db.BeginTx(ctx, nil)

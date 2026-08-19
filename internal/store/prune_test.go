@@ -128,3 +128,37 @@ func TestPruneExpiredUsesConfigMaxAge(t *testing.T) {
 		t.Errorf("PruneExpired = %d, want 1", n)
 	}
 }
+
+func TestMarkOpenClearsClosedFlag(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(a, "p", 1, "h")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkClosed(ctx(), "p", 1); err != nil {
+		t.Fatal(err)
+	}
+	closed, err := st.Closed(ctx(), "p", 1)
+	if err != nil || !closed {
+		t.Fatalf("Closed after MarkClosed: closed=%v err=%v", closed, err)
+	}
+	if err := st.MarkOpen(ctx(), "p", 1); err != nil {
+		t.Fatal(err)
+	}
+	closed, err = st.Closed(ctx(), "p", 1)
+	if err != nil || closed {
+		t.Fatalf("Closed after MarkOpen: closed=%v err=%v", closed, err)
+	}
+	_, err = st.PruneClosed(ctx(), "p", 1)
+	if !errors.Is(err, ErrMROpen) {
+		t.Fatalf("PruneClosed after MarkOpen: %v", err)
+	}
+}
+
+func TestClosedUnknownMergeRequest(t *testing.T) {
+	st := openTemp(t)
+	_, err := st.Closed(ctx(), "missing", 1)
+	if err == nil {
+		t.Fatal("expected error for unknown merge request")
+	}
+}
