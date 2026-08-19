@@ -63,8 +63,12 @@ type Server struct {
 	closeOnce sync.Once
 	closeErr  error
 
+	drainOnce sync.Once
+	drainErr  error
+
 	pruneStopped bool
 	enqueueWait  *sync.Cond
+	inFlight     map[mrKey]int
 }
 
 func New(cfg Config, appCfg *config.Config, runner Runner, log *slog.Logger) (*Server, error) {
@@ -99,6 +103,7 @@ func New(cfg Config, appCfg *config.Config, runner Runner, log *slog.Logger) (*S
 		dedup:      make(map[string]time.Time),
 		pruneStop:  make(chan struct{}),
 		pruneDone:  make(chan struct{}),
+		inFlight:   make(map[mrKey]int),
 	}
 	s.enqueueWait = sync.NewCond(&s.mu)
 	mux := http.NewServeMux()
@@ -190,6 +195,9 @@ func (s *Server) closeResources(grace time.Duration) error {
 	_ = s.drain(grace)
 	s.stopPrune()
 	s.cancelJobs()
+	if s.HasInFlightJobs() {
+		return nil
+	}
 	if s.store != nil {
 		if err := s.store.Close(); err != nil {
 			return err
@@ -200,6 +208,13 @@ func (s *Server) closeResources(grace time.Duration) error {
 }
 
 func (s *Server) drain(grace time.Duration) error {
+	s.drainOnce.Do(func() {
+		s.drainErr = s.doDrain(grace)
+	})
+	return s.drainErr
+}
+
+func (s *Server) doDrain(grace time.Duration) error {
 	s.mu.Lock()
 	s.stopping = true
 	if s.enqueueWait != nil {
@@ -226,11 +241,34 @@ func (s *Server) drain(grace time.Duration) error {
 	case <-done:
 		return nil
 	case <-time.After(grace):
-		s.log.Error("shutdown grace period exceeded; waiting for in-flight jobs after cancelling their context")
+		s.log.Error("shutdown grace period exceeded; cancelling in-flight jobs")
 		s.cancelJobs()
-		<-done
-		return nil
+		select {
+		case <-done:
+			return nil
+		case <-time.After(grace):
+			s.mu.Lock()
+			jobs := s.inFlightSnapshotLocked()
+			s.mu.Unlock()
+			if len(jobs) == 0 {
+				s.log.Error("shutdown abandoned: worker ignored cancellation; leaving store open until process exit")
+				return nil
+			}
+			for _, j := range jobs {
+				s.log.Error("shutdown abandoned: job ignored cancellation; leaving store open until process exit",
+					"project", j.project, "mr_iid", j.iid)
+			}
+			return nil
+		}
 	}
+}
+
+// HasInFlightJobs reports whether a worker is still inside execute.
+// After an abandoned shutdown the store must stay open while this is true.
+func (s *Server) HasInFlightJobs() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.inFlight) > 0
 }
 
 func (s *Server) stopPrune() {

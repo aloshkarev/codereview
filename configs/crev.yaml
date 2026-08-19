@@ -333,17 +333,18 @@ publish:
 # Persistence for publish idempotency (T18). The store decides post/update/skip
 # /resolve; T19 talks to GitLab. PruneExpired runs from crev serve (close/merge
 # and an hourly ticker), never from Open. Closed rows age out after max_age.
-# Open rows with last_seen_at older than max_open_age age out too, except
-# in-flight claimed findings.
+# Open rows with last_seen_at older than max_open_age drop their finding
+# and run rows, except in-flight claimed findings. The merge_requests row
+# is kept as a tombstone (findings_pruned) so a later push searches the
+# GitLab fingerprint marker instead of posting a duplicate comment.
 # omitted enabled is true; explicit false skips opening the database.
 # omitted busy_timeout is 5s; explicit 0s is rejected.
 # omitted prune.max_age is 720h (30 days after MarkClosed); explicit 0s is rejected.
 # omitted prune.max_open_age is 720h after last_seen_at for merge requests
 # that were never marked closed (missed close/merge, or an MR that stays
-# open). That is what bounds growth: every row is closed+aged, stale-open,
-# claimed (in-flight, skipped), or recently active. A still-open MR with
-# no webhook for max_open_age may be deleted; a later review of that MR
-# can re-post comments. In-flight claimed rows are never deleted.
+# open). That is what bounds finding-row growth: every finding row is
+# closed+aged, stale-open (deleted, tombstone kept), claimed (in-flight,
+# skipped), or recently active. In-flight claimed rows are never deleted.
 # path must be non-empty when enabled. CREV_STORE_PATH overrides path.
 store:
   enabled: true
@@ -356,7 +357,10 @@ store:
 # Webhook listener (`crev serve`). The secret is never stored here:
 # secret_token_env names the environment variable. An empty value is a
 # startup error, not a warning. Pointers: omitted workers/queue_size use
-# 2 / 32; explicit 0 is rejected. omitted shutdown_grace is 60s; omitted
+# 2 / 32; explicit 0 is rejected. omitted shutdown_grace is 60s (after
+# that wait, jobs are cancelled and the server waits the same duration
+# again; a job that ignores cancel is logged and shutdown returns with
+# the store left open). omitted
 # job_timeout is 10m; explicit 0s is rejected. ReadHeaderTimeout is set
 # in process and is not configurable here.
 #

@@ -155,6 +155,13 @@ func checkGitLab(ctx context.Context, cfg *config.Config) (tokenCheck, apiCheck 
 		apiCheck = Check{Name: "gitlab.api", Detail: redactSecrets(err.Error(), cfg)}
 		return tokenCheck, apiCheck
 	}
+	if !gitlab.SupportsMergeRequestDiffs(ver) {
+		apiCheck = Check{
+			Name:   "gitlab.api",
+			Detail: fmt.Sprintf("version %s is older than 15.7; crev ingest requires GET .../merge_requests/:iid/diffs", ver),
+		}
+		return tokenCheck, apiCheck
+	}
 	apiCheck = Check{Name: "gitlab.api", OK: true, Detail: "version " + ver + " (" + rev + ")"}
 	return tokenCheck, apiCheck
 }

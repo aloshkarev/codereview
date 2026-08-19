@@ -74,6 +74,8 @@ A run that reviewed only part of the planned work is honest about it:
 ## Requirements
 
 - Go 1.26, `CGO_ENABLED=1` (tree-sitter grammars are C).
+- GitLab **15.7 or newer** for merge-request ingest (`GET .../diffs`).
+  `crev doctor` reports the requirement against an older instance.
 - A configuration file. `config.Load` always requires `llm.base_url` (an
   absolute `http` or `https` URL). `gitlab.url` may be empty for a local
   `--diff` run; `--mr` requires it.

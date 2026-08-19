@@ -3,6 +3,7 @@ package publish
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1224,6 +1225,7 @@ func TestPublishTwelvePushIdempotency(t *testing.T) {
 	if len(cap.reqs) != 33 {
 		t.Errorf("total HTTP = %d, want 33 (%v)", len(cap.reqs), cap.methods())
 	}
+	t.Logf("twelve-push: discussion POSTs=%d total HTTP=%d", cap.count(http.MethodPost, "/discussions"), len(cap.reqs))
 	posts := discussionCreateFingerprints(t, cap)
 	for _, fp := range []string{"fp-A", "fp-B", "fp-C", "fp-D"} {
 		if posts[fp] != 1 {
@@ -1299,4 +1301,135 @@ func assertLiveFindingsVisible(t *testing.T, st *store.Store, cap *captured, rep
 				f.Fingerprint, ok, row.Status, row.DiscussionID, row.NoteID, note)
 		}
 	}
+}
+
+func TestPublishAfterStaleOpenPruneDoesNotDuplicateDiscussion(t *testing.T) {
+	cap := &captured{}
+	path := filepath.Join(t.TempDir(), "state.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	var (
+		mu          sync.Mutex
+		discussions []map[string]any
+		nextID      = 0
+	)
+	h := muxOK(cap, func(w http.ResponseWriter, r *http.Request) bool {
+		switch {
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/discussions") && !strings.Contains(r.URL.Path, "/notes"):
+			var payload map[string]any
+			if err := json.Unmarshal(mustReadBody(t, r), &payload); err != nil {
+				t.Fatalf("discussion POST json: %v", err)
+			}
+			body, _ := payload["body"].(string)
+			mu.Lock()
+			nextID++
+			id := fmt.Sprintf("disc-%d", nextID)
+			noteID := 100 + nextID
+			discussions = append(discussions, map[string]any{
+				"id": id,
+				"notes": []map[string]any{{
+					"id":   noteID,
+					"body": body,
+				}},
+			})
+			n := nextID
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(discussionJSON(id, noteID, body)))
+			if n != 1 {
+				t.Errorf("unexpected discussion POST #%d (duplicate)", n)
+			}
+			return true
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/discussions"):
+			mu.Lock()
+			raw, err := json.Marshal(discussions)
+			mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(raw)
+			return true
+		default:
+			return false
+		}
+	})
+	p := newPublisher(t, h, st, onPublish(t))
+	f := namedFinding("fp-stale", 12)
+	rep := baseReport(f)
+
+	if _, err := p.Publish(context.Background(), rep); err != nil {
+		t.Fatalf("first publish: %v", err)
+	}
+	before := cap.count(http.MethodPost, "/discussions")
+	if before != 1 {
+		t.Fatalf("discussion POSTs after first publish = %d, want 1 (%v)", before, cap.methods())
+	}
+
+	backdateOpenMergeRequest(t, path, rep.ProjectPath, rep.MRIID)
+	n, err := st.PruneStaleOpen(context.Background(), time.Unix(100, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n < 1 {
+		t.Fatalf("PruneStaleOpen deleted %d finding rows, want at least 1", n)
+	}
+	left, err := st.PublishedFor(context.Background(), rep.ProjectPath, rep.MRIID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 0 {
+		t.Fatalf("finding rows remain after prune: %d", len(left))
+	}
+
+	if _, err := p.Publish(context.Background(), rep); err != nil {
+		t.Fatalf("second publish after prune: %v", err)
+	}
+	after := cap.count(http.MethodPost, "/discussions")
+	if after != before {
+		t.Fatalf("discussion POSTs after prune+republish = %d, want %d (no duplicate); methods=%v", after, before, cap.methods())
+	}
+	if cap.count(http.MethodGet, "/discussions") < 1 {
+		t.Fatalf("second publish must search discussions: %v", cap.methods())
+	}
+	t.Logf("discussion POSTs before prune=%d after prune+republish=%d GET /discussions=%d HTTP=%v",
+		before, after, cap.count(http.MethodGet, "/discussions"), cap.methods())
+}
+
+func backdateOpenMergeRequest(t *testing.T, path, project string, iid int) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?mode=rw&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	res, err := db.ExecContext(context.Background(), `
+UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ? AND mr_iid = ?
+`, project, iid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("backdate last_seen_at: rows=%d, want 1", n)
+	}
+}
+
+func mustReadBody(t *testing.T, r *http.Request) []byte {
+	t.Helper()
+	if r.Body == nil {
+		return nil
+	}
+	b, err := io.ReadAll(r.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Body = io.NopCloser(bytes.NewReader(b))
+	return b
 }

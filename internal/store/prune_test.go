@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -169,6 +170,9 @@ func TestPruneStaleOpenDeletesAbandonedOpenMergeRequest(t *testing.T) {
 	if err := st.RecordPublished(ctx(), published(a, "stale/p", 1, "h")); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := st.StartRun(ctx(), Run{ProjectPath: "stale/p", MRIID: 1, HeadSHA: "h"}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "stale/p"); err != nil {
 		t.Fatal(err)
 	}
@@ -177,14 +181,23 @@ func TestPruneStaleOpenDeletesAbandonedOpenMergeRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	if n != 1 {
-		t.Errorf("pruned = %d, want 1", n)
+		t.Errorf("pruned finding rows = %d, want 1", n)
 	}
 	rows, err := st.PublishedFor(ctx(), "stale/p", 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(rows) != 0 {
-		t.Fatalf("stale open rows remain: %d", len(rows))
+		t.Fatalf("stale open finding rows remain: %d", len(rows))
+	}
+	if got := tableCount(t, st, "merge_requests"); got != 1 {
+		t.Fatalf("merge request tombstone missing: count=%d", got)
+	}
+	if !mergeRequestFindingsPruned(t, st, "stale/p", 1) {
+		t.Fatal("findings_pruned flag unset on the kept merge request row")
+	}
+	if got := tableCount(t, st, "runs"); got != 0 {
+		t.Fatalf("run rows remain after stale-open prune: %d", got)
 	}
 }
 
@@ -227,4 +240,107 @@ func TestPruneStaleOpenKeepsRecentOpenAndClaimed(t *testing.T) {
 	if len(claimedRows) != 1 || claimedRows[0].Status != StatusClaimed {
 		t.Fatalf("claimed in-flight row was pruned: %+v", claimedRows)
 	}
+}
+
+func TestPruneStaleOpenBoundsGrowthAcrossManyMergeRequests(t *testing.T) {
+	st := openTemp(t)
+	const staleN, liveN, closedN, findingsEach = 40, 5, 8, 4
+	for i := 0; i < staleN; i++ {
+		seedMRFindings(t, st, "stale", i+1, findingsEach)
+	}
+	for i := 0; i < liveN; i++ {
+		seedMRFindings(t, st, "live", i+1, findingsEach)
+	}
+	for i := 0; i < closedN; i++ {
+		seedMRFindings(t, st, "closed", i+1, findingsEach)
+		if err := st.MarkClosed(ctx(), "closed", i+1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "stale"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET closed_at = 1 WHERE project_path = ?`, "closed"); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := tableCount(t, st, "published_findings"); got != (staleN+liveN+closedN)*findingsEach {
+		t.Fatalf("pre-prune findings = %d", got)
+	}
+
+	closedPruned, err := st.PruneOlderThan(ctx(), time.Unix(100, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closedPruned != closedN {
+		t.Fatalf("closed pruned = %d, want %d", closedPruned, closedN)
+	}
+	stalePruned, err := st.PruneStaleOpen(ctx(), time.Unix(100, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stalePruned != staleN*findingsEach {
+		t.Fatalf("stale finding rows pruned = %d, want %d", stalePruned, staleN*findingsEach)
+	}
+
+	assertGrowthBound(t, st, staleN, liveN, findingsEach)
+
+	again, err := st.PruneStaleOpen(ctx(), time.Unix(100, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again != 0 {
+		t.Fatalf("second stale prune deleted %d finding rows, want 0", again)
+	}
+	assertGrowthBound(t, st, staleN, liveN, findingsEach)
+	t.Logf("growth bound: merge_requests=%d published_findings=%d runs=%d (stale tombstones=%d live=%d findings_each=%d)",
+		tableCount(t, st, "merge_requests"), tableCount(t, st, "published_findings"), tableCount(t, st, "runs"),
+		staleN, liveN, findingsEach)
+}
+
+func seedMRFindings(t *testing.T, st *Store, project string, iid, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		f := finding("r", "a.go", project+"-"+strconv.Itoa(iid)+"-"+strconv.Itoa(i), i+1, model.SeverityInfo)
+		if err := st.RecordPublished(ctx(), published(f, project, iid, "h")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func assertGrowthBound(t *testing.T, st *Store, staleN, liveN, findingsEach int) {
+	t.Helper()
+	mrs := tableCount(t, st, "merge_requests")
+	if mrs != staleN+liveN {
+		t.Fatalf("merge_requests = %d, want %d (stale tombstones + live)", mrs, staleN+liveN)
+	}
+	findings := tableCount(t, st, "published_findings")
+	if findings != liveN*findingsEach {
+		t.Fatalf("published_findings = %d, want %d (live MRs only)", findings, liveN*findingsEach)
+	}
+	if got := tableCount(t, st, "runs"); got != 0 {
+		t.Fatalf("runs = %d, want 0", got)
+	}
+}
+
+func tableCount(t *testing.T, st *Store, table string) int {
+	t.Helper()
+	var n int
+	q := "SELECT COUNT(*) FROM " + table
+	if err := st.db.QueryRowContext(ctx(), q).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func mergeRequestFindingsPruned(t *testing.T, st *Store, project string, iid int) bool {
+	t.Helper()
+	var v int
+	err := st.db.QueryRowContext(ctx(), `
+SELECT findings_pruned FROM merge_requests WHERE project_path = ? AND mr_iid = ?
+`, project, iid).Scan(&v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v != 0
 }

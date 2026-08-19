@@ -14,8 +14,9 @@
 //  3. RecordPublished or ConfirmResolved / ConfirmDismissed after GitLab
 //     succeeds. Never record success without the GitLab ids.
 //
-// ActionReconcile is the only path that recovers GitLab ids after a crash:
-// T19 searches discussions for FingerprintMarker before posting or resolving.
+// ActionReconcile is the only path that recovers GitLab ids after a crash
+// or after stale-open prune deleted per-finding rows: T19 searches
+// discussions for FingerprintMarker before posting or resolving.
 // Omitting the marker, ignoring reconcile, calling Decide on a live run, or
 // recording empty ids silently loses the no-duplicate guarantee.
 package store

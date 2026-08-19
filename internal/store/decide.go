@@ -14,8 +14,9 @@ import (
 type Action string
 
 const (
-	// ActionPost: no stored row. T19 creates a GitLab discussion whose body
-	// contains FingerprintMarker(Finding.Fingerprint), then RecordPublished
+	// ActionPost: no stored row and the merge request is not a prune
+	// tombstone. T19 creates a GitLab discussion whose body contains
+	// FingerprintMarker(Finding.Fingerprint), then RecordPublished
 	// with the returned discussion and note ids.
 	ActionPost Action = "post"
 
@@ -34,8 +35,10 @@ const (
 	ActionResolve Action = "resolve"
 
 	// ActionReconcile: stored row is claimed (or otherwise has empty GitLab
-	// ids). T19 must not post blindly. Search MR discussions for
-	// FingerprintMarker(Previous.Fingerprint), then:
+	// ids), or the merge request is a prune tombstone whose finding rows
+	// were deleted after max_open_age. T19 must not post blindly. Search
+	// MR discussions for FingerprintMarker(Previous.Fingerprint, or
+	// Finding.Fingerprint when Previous is empty), then:
 	//
 	//   - Finding present: marker found → RecordPublished with those ids;
 	//     marker missing → treat as post (claim already held) and
@@ -45,8 +48,9 @@ const (
 	//     ConfirmResolved with no HTTP.
 	//
 	// This is the only action that recovers a comment posted then unconfirmed
-	// when the store has no ids. A dedicated action would be dropped by a
-	// switch that handles only post/update/skip/resolve.
+	// when the store has no ids, including after stale-open prune. A
+	// dedicated action would be dropped by a switch that handles only
+	// post/update/skip/resolve.
 	ActionReconcile Action = "reconcile"
 )
 
@@ -104,7 +108,11 @@ func (s *Store) decide(ctx context.Context, in DecideInput, claim bool) ([]Decis
 		if err != nil {
 			return nil, err
 		}
-		return planDecisions(in, stored), nil
+		pruned, err := s.mergeRequestFindingsPruned(ctx, s.db, in.ProjectPath, in.MRIID)
+		if err != nil {
+			return nil, err
+		}
+		return planDecisions(in, stored, pruned), nil
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -116,6 +124,10 @@ func (s *Store) decide(ctx context.Context, in DecideInput, claim bool) ([]Decis
 	if err := s.ensureMR(ctx, tx, in.ProjectPath, in.MRIID, now); err != nil {
 		return nil, err
 	}
+	pruned, err := s.mergeRequestFindingsPruned(ctx, tx, in.ProjectPath, in.MRIID)
+	if err != nil {
+		return nil, err
+	}
 	stored, err := s.queryPublished(ctx, tx, `
 SELECT `+publishedCols+` FROM published_findings
 WHERE project_path = ? AND mr_iid = ?
@@ -124,9 +136,9 @@ ORDER BY fingerprint
 	if err != nil {
 		return nil, fmt.Errorf("store: decide load: %w", err)
 	}
-	decs := planDecisions(in, stored)
-	for _, d := range decs {
-		if d.Action != ActionPost {
+	decs := planDecisions(in, stored, pruned)
+	for i, d := range decs {
+		if !claimNeeded(d) {
 			continue
 		}
 		_, err := tx.ExecContext(ctx, `
@@ -139,6 +151,19 @@ INSERT INTO published_findings (
 		if err != nil {
 			return nil, fmt.Errorf("store: claim %s: %w", d.Finding.Fingerprint, err)
 		}
+		if d.Action == ActionReconcile {
+			decs[i].Previous = PublishedFinding{
+				Fingerprint: d.Finding.Fingerprint,
+				ProjectPath: in.ProjectPath,
+				MRIID:       in.MRIID,
+				Path:        d.Finding.Path,
+				Line:        d.Finding.Line,
+				Severity:    d.Finding.Severity,
+				HeadSHA:     in.HeadSHA,
+				Status:      StatusClaimed,
+				ClaimedAt:   time.Unix(now, 0).UTC(),
+			}
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("store: decide commit: %w", err)
@@ -146,7 +171,14 @@ INSERT INTO published_findings (
 	return decs, nil
 }
 
-func planDecisions(in DecideInput, stored []PublishedFinding) []Decision {
+func claimNeeded(d Decision) bool {
+	if d.Action == ActionPost {
+		return true
+	}
+	return d.Action == ActionReconcile && d.Previous.Fingerprint == ""
+}
+
+func planDecisions(in DecideInput, stored []PublishedFinding, findingsPruned bool) []Decision {
 	prev := make(map[string]PublishedFinding, len(stored))
 	for _, p := range stored {
 		prev[p.Fingerprint] = p
@@ -160,6 +192,10 @@ func planDecisions(in DecideInput, stored []PublishedFinding) []Decision {
 		seen[f.Fingerprint] = struct{}{}
 		p, ok := prev[f.Fingerprint]
 		if !ok {
+			if findingsPruned {
+				out = append(out, Decision{Action: ActionReconcile, Finding: f})
+				continue
+			}
 			out = append(out, Decision{Action: ActionPost, Finding: f})
 			continue
 		}

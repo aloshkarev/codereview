@@ -57,6 +57,11 @@ func NormalizeCode(s string) string {
 	return b.String()
 }
 
+// ComputeFingerprint is the stable identity of one finding: SHA-256 of
+// ruleID, path, and NormalizeCode(code), encoded as 64 lowercase hex
+// characters. Line numbers are not part of the identity, so a line shift
+// updates the existing comment. Path is: renaming a file produces a new
+// fingerprint, a new inline comment, and a resolve of the old discussion.
 func ComputeFingerprint(ruleID, path, code string) string {
 	sum := sha256.Sum256([]byte(ruleID + "\x00" + path + "\x00" + NormalizeCode(code)))
 	return hex.EncodeToString(sum[:])

@@ -134,29 +134,74 @@ func (s *Store) PruneExpired(ctx context.Context) (int, error) {
 	return n, nil
 }
 
-// PruneStaleOpen deletes open merge requests whose last_seen_at is older
-// than cutoff. That bounds growth when close/merge never arrives. Rows
-// with a claimed finding are kept: an in-flight DecideAndClaim still
-// needs them. A later webhook MarkOpen's and the next prune sees a
-// fresh last_seen_at.
-func (s *Store) PruneStaleOpen(ctx context.Context, cutoff time.Time) (int, error) {
-	res, err := s.db.ExecContext(ctx, `
-DELETE FROM merge_requests
-WHERE closed = 0
+// staleOpenPred selects open merge requests that have not been seen since
+// cutoff and have no in-flight claimed finding. The merge_requests row is
+// kept as a tombstone (findings_pruned=1) so a later Decide returns
+// reconcile instead of post.
+const staleOpenPred = `
+closed = 0
   AND last_seen_at < ?
   AND NOT EXISTS (
     SELECT 1 FROM published_findings
     WHERE published_findings.project_path = merge_requests.project_path
       AND published_findings.mr_iid = merge_requests.mr_iid
       AND published_findings.status = 'claimed'
-  )
-`, cutoff.Unix())
+  )`
+
+// PruneStaleOpen deletes published_findings and runs for open merge
+// requests whose last_seen_at is older than cutoff, and marks the cheap
+// merge_requests row as a prune tombstone. That bounds finding-row growth
+// when close/merge never arrives, while keeping enough memory that a later
+// push reconciles via FingerprintMarker instead of posting a duplicate.
+// Rows with a claimed finding are kept: an in-flight DecideAndClaim still
+// needs them.
+func (s *Store) PruneStaleOpen(ctx context.Context, cutoff time.Time) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, fmt.Errorf("store: prune stale open: %w", err)
+		return 0, fmt.Errorf("store: prune stale open begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	cutoffUnix := cutoff.Unix()
+	res, err := tx.ExecContext(ctx, `
+DELETE FROM published_findings
+WHERE (project_path, mr_iid) IN (
+  SELECT project_path, mr_iid FROM merge_requests WHERE`+staleOpenPred+`
+)`, cutoffUnix)
+	if err != nil {
+		return 0, fmt.Errorf("store: prune stale open findings: %w", err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return 0, fmt.Errorf("store: prune stale open rows: %w", err)
+		return 0, fmt.Errorf("store: prune stale open findings rows: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+DELETE FROM runs
+WHERE (project_path, mr_iid) IN (
+  SELECT project_path, mr_iid FROM merge_requests WHERE`+staleOpenPred+`
+)`, cutoffUnix); err != nil {
+		return 0, fmt.Errorf("store: prune stale open runs: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE merge_requests SET findings_pruned = 1
+WHERE`+staleOpenPred, cutoffUnix); err != nil {
+		return 0, fmt.Errorf("store: prune stale open tombstone: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("store: prune stale open commit: %w", err)
 	}
 	return int(n), nil
+}
+
+func (s *Store) mergeRequestFindingsPruned(ctx context.Context, q querier, project string, iid int) (bool, error) {
+	var v int
+	err := q.QueryRowContext(ctx, `
+SELECT findings_pruned FROM merge_requests WHERE project_path = ? AND mr_iid = ?
+`, project, iid).Scan(&v)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("store: findings pruned: %w", err)
+	}
+	return v != 0, nil
 }

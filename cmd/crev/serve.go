@@ -53,12 +53,20 @@ func newServeCmd(flags *rootFlags) *cobra.Command {
 					"job_timeout", cfg.Server.Timeout().String(),
 					"worst_case_budget", budget.String())
 			}
+			var srv *server.Server
 			runner, closer, err := newServeRunner(cfg, log)
 			if err != nil {
 				return &exitError{code: 2, msg: err.Error()}
 			}
-			defer closer()
-			srv, err := server.New(server.Config{
+			defer func() {
+				skipStore := srv != nil && srv.HasInFlightJobs()
+				if srv != nil {
+					_ = srv.Close()
+					skipStore = srv.HasInFlightJobs()
+				}
+				closer(skipStore)
+			}()
+			srv, err = server.New(server.Config{
 				Addr:           cfg.Server.ListenAddr(),
 				SecretTokenEnv: secretEnv,
 				Workers:        cfg.Server.WorkerCount(),
@@ -69,7 +77,6 @@ func newServeCmd(flags *rootFlags) *cobra.Command {
 			if err != nil {
 				return &exitError{code: 2, msg: err.Error()}
 			}
-			defer func() { _ = srv.Close() }()
 			ctx, stop := interruptContext(cmd.Context())
 			defer stop()
 			log.Info("listening", "addr", cfg.Server.ListenAddr(), "workers", cfg.Server.WorkerCount(), "gitlab_project", cfg.GitLab.Project, "mapped_projects", len(cfg.Server.Projects))
@@ -85,7 +92,7 @@ func newServeCmd(flags *rootFlags) *cobra.Command {
 	return cmd
 }
 
-func newServeRunner(cfg *config.Config, log *slog.Logger) (server.Runner, func(), error) {
+func newServeRunner(cfg *config.Config, log *slog.Logger) (server.Runner, func(skipStore bool), error) {
 	parser := lang.NewParser()
 	completer, err := llm.NewOpenAI(cfg.LLM, cfg.LLMAPIKey(os.Getenv), log)
 	if err != nil {
@@ -118,7 +125,10 @@ func newServeRunner(cfg *config.Config, log *slog.Logger) (server.Runner, func()
 			Store:     st,
 		}, log)
 	}
-	closer := func() {
+	closer := func(skipStore bool) {
+		if skipStore {
+			return
+		}
 		if st != nil {
 			_ = st.Close()
 		}

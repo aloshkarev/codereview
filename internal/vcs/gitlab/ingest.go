@@ -2,6 +2,7 @@ package gitlab
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -128,7 +129,12 @@ func (c *Client) getMergeRequestDiffsPage(ctx context.Context, project string, i
 	var payload []*mrDiff
 	resp, err := c.raw.Do(req, &payload)
 	if err != nil {
-		return nil, nil, wrapGitLabError("list merge request diffs", err, c.token)
+		wrapped := annotate("list merge request diffs", err, c.token)
+		var se *StatusError
+		if errors.As(wrapped, &se) && se.StatusCode == http.StatusNotFound {
+			return nil, nil, fmt.Errorf("list merge request diffs: GitLab 15.7 or newer is required (GET .../merge_requests/:iid/diffs): %w", wrapped)
+		}
+		return nil, nil, wrapped
 	}
 	return payload, resp, nil
 }

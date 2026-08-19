@@ -373,6 +373,36 @@ func TestFetchMergeRequestNotFound(t *testing.T) {
 	assertNoToken(t, err)
 }
 
+func TestFetchMergeRequestDiffs404NamesVersionRequirement(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "/diffs") {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"404 Not Found"}`)
+			return
+		}
+		if strings.Contains(r.URL.Path, "/merge_requests/7") {
+			_, _ = w.Write(testdata(t, "mr.json"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	c := newTestClient(t, srv)
+	cs, err := c.FetchMergeRequest(context.Background(), testProject, 7)
+	if cs != nil {
+		t.Error("ChangeSet must be nil when /diffs is missing")
+	}
+	if err == nil {
+		t.Fatal("expected error naming the GitLab 15.7 requirement")
+	}
+	if !strings.Contains(err.Error(), "15.7") {
+		t.Errorf("error %q does not name GitLab 15.7", err)
+	}
+	assertNoToken(t, err)
+}
+
 func TestFetchMergeRequestMalformedDiffsJSON(t *testing.T) {
 	srv := mrTestServer(t, testdata(t, "mr.json"), []byte(`[{"diff":`))
 	t.Cleanup(srv.Close)

@@ -2,7 +2,7 @@ package store
 
 // currentSchemaVersion is the latest migration this binary can apply.
 // Opening a database whose stored version is greater is a hard error.
-const currentSchemaVersion = 1
+const currentSchemaVersion = 2
 
 // migrations[i] brings a database from version i to i+1. Never edit a
 // published slice; append a new one and bump currentSchemaVersion.
@@ -51,6 +51,9 @@ var migrations = [][]string{
 )`,
 		`CREATE INDEX IF NOT EXISTS idx_runs_mr ON runs(project_path, mr_iid)`,
 		`CREATE INDEX IF NOT EXISTS idx_merge_requests_closed ON merge_requests(closed, closed_at)`,
+	},
+	{
+		`ALTER TABLE merge_requests ADD COLUMN findings_pruned INTEGER NOT NULL DEFAULT 0`,
 	},
 }
 

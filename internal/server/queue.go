@@ -144,10 +144,20 @@ func (s *Server) drainPending(k mrKey) {
 	for {
 		s.mu.Lock()
 		st, ok := s.slots[k]
-		if !ok || st.pending == nil {
-			if ok {
-				delete(s.slots, k)
+		if !ok {
+			s.mu.Unlock()
+			return
+		}
+		for st.sending {
+			s.enqueueWait.Wait()
+			st, ok = s.slots[k]
+			if !ok {
+				s.mu.Unlock()
+				return
 			}
+		}
+		if st.pending == nil {
+			delete(s.slots, k)
 			s.mu.Unlock()
 			return
 		}
@@ -159,6 +169,8 @@ func (s *Server) drainPending(k mrKey) {
 }
 
 func (s *Server) execute(j job) {
+	s.noteInFlight(j, 1)
+	defer s.noteInFlight(j, -1)
 	defer func() {
 		if rec := recover(); rec != nil {
 			s.log.Error("job panicked", "project", j.project, "mr_iid", j.iid)
@@ -172,6 +184,25 @@ func (s *Server) execute(j job) {
 	default:
 		s.handleReview(ctx, j)
 	}
+}
+
+func (s *Server) noteInFlight(j job, delta int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.inFlight[j.key()] + delta
+	if n <= 0 {
+		delete(s.inFlight, j.key())
+		return
+	}
+	s.inFlight[j.key()] = n
+}
+
+func (s *Server) inFlightSnapshotLocked() []job {
+	out := make([]job, 0, len(s.inFlight))
+	for k := range s.inFlight {
+		out = append(out, job{project: k.project, iid: k.iid})
+	}
+	return out
 }
 
 func (s *Server) handleReview(ctx context.Context, j job) {

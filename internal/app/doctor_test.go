@@ -104,6 +104,37 @@ func TestDoctorGitLabTokenAndAPI(t *testing.T) {
 	}
 }
 
+func TestDoctorGitLabOlderThanDiffsAPIFails(t *testing.T) {
+	t.Setenv("CREV_TEST_GITLAB_TOKEN", "tok")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "models") {
+			_, _ = w.Write([]byte(`{"data":[]}`))
+			return
+		}
+		if strings.Contains(r.URL.Path, "version") {
+			_, _ = w.Write([]byte(`{"version":"15.6.1-ee","revision":"old"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	cfg := testCFG(t)
+	cfg.LLM.BaseURL = srv.URL + "/v1"
+	cfg.GitLab.URL = srv.URL
+	cfg.GitLab.TokenEnv = "CREV_TEST_GITLAB_TOKEN"
+	res := Doctor(context.Background(), cfg, discardLog())
+	api := checkByName(res, "gitlab.api")
+	if api.OK || api.Skipped {
+		t.Fatalf("old GitLab should fail gitlab.api: %+v", api)
+	}
+	if !strings.Contains(api.Detail, "15.7") {
+		t.Errorf("detail %q does not name the 15.7 requirement", api.Detail)
+	}
+	if res.OK {
+		t.Fatal("Doctor.OK true on GitLab older than 15.7")
+	}
+}
+
 func TestDoctorStoreWritableAndReadOnly(t *testing.T) {
 	cfg := testCFG(t)
 	res := Doctor(context.Background(), cfg, discardLog())
@@ -199,7 +230,7 @@ func TestDoctorOptionalFailureDoesNotClearOKWhenOnlyOptionalFails(t *testing.T) 
 			return
 		}
 		if strings.Contains(r.URL.Path, "version") {
-			_, _ = w.Write([]byte(`{"version":"1","revision":"x"}`))
+			_, _ = w.Write([]byte(`{"version":"16.0.0","revision":"x"}`))
 			return
 		}
 		http.NotFound(w, r)

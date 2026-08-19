@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"gitlab.local/tools/codereview/internal/model"
 )
@@ -465,4 +466,102 @@ func actionsOf(decs []Decision) []Action {
 		out[i] = d.Action
 	}
 	return out
+}
+
+func TestDecideAfterStaleOpenPruneReconcilesInsteadOfPost(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(a, "p", 1, "h1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "p"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PruneStaleOpen(ctx(), time.Unix(100, 0)); err != nil {
+		t.Fatal(err)
+	}
+
+	dry, err := st.Decide(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: []model.Finding{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dry) != 1 || dry[0].Action != ActionReconcile {
+		t.Fatalf("dry-run after prune = %v, want reconcile so the marker is searched", actionsOf(dry))
+	}
+	if _, ok, err := st.AlreadyPublished(ctx(), "p", 1, a.Fingerprint); err != nil || ok {
+		t.Fatalf("dry-run wrote a row: ok=%v err=%v", ok, err)
+	}
+
+	decs, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: []model.Finding{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 1 || decs[0].Action != ActionReconcile {
+		t.Fatalf("after prune = %v, want reconcile (not post)", actionsOf(decs))
+	}
+	if decs[0].Finding.Fingerprint != a.Fingerprint {
+		t.Fatal("Finding must be present so T19 searches then re-posts only if the marker is gone")
+	}
+	if decs[0].Previous.Status != StatusClaimed {
+		t.Errorf("Previous.Status = %s, want claimed (claim-before-GitLab)", decs[0].Previous.Status)
+	}
+	if decs[0].Previous.DiscussionID != "" || decs[0].Previous.NoteID != 0 {
+		t.Errorf("claimed prune-reconcile must have empty GitLab ids: %+v", decs[0].Previous)
+	}
+	got, ok, err := st.AlreadyPublished(ctx(), "p", 1, a.Fingerprint)
+	if err != nil || !ok {
+		t.Fatalf("claim row missing: ok=%v err=%v", ok, err)
+	}
+	if got.Status != StatusClaimed {
+		t.Errorf("stored status = %s, want claimed", got.Status)
+	}
+}
+
+func TestDecideAfterPruneRecordedFindingSkips(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(a, "p", 1, "h1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "p"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PruneStaleOpen(ctx(), time.Unix(100, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: []model.Finding{a}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordPublished(ctx(), published(a, "p", 1, "h2")); err != nil {
+		t.Fatal(err)
+	}
+	decs, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h3", Findings: []model.Finding{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 1 || decs[0].Action != ActionSkip {
+		t.Fatalf("rehydrated finding = %v, want skip", actionsOf(decs))
+	}
+}
+
+func TestDecideNewFindingOnPruneTombstoneReconciles(t *testing.T) {
+	st := openTemp(t)
+	old := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(old, "p", 1, "h1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "p"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PruneStaleOpen(ctx(), time.Unix(100, 0)); err != nil {
+		t.Fatal(err)
+	}
+	fresh := finding("r2", "b.go", "y", 2, model.SeverityMinor)
+	decs, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: []model.Finding{fresh}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 1 || decs[0].Action != ActionReconcile {
+		t.Fatalf("new finding on tombstone = %v, want reconcile (search, then post if no marker)", actionsOf(decs))
+	}
 }

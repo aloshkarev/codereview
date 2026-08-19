@@ -269,7 +269,7 @@ SAST `scan.status` is always `success` (GitLab's enum). Honesty goes in
 | `path` | `.crev/state.db` | Required non-empty when enabled. Overridden by `CREV_STORE_PATH`. |
 | `busy_timeout` | `5s` | Must be positive if set. |
 | `prune.max_age` | `720h` | Closed rows after `MarkClosed`. Must be positive if set. |
-| `prune.max_open_age` | `720h` | Open rows with `last_seen_at` older than this, except in-flight `claimed` findings. A later review of a pruned-then-still-open MR may re-post comments. |
+| `prune.max_open_age` | `720h` | Finding and run rows for open merge requests with `last_seen_at` older than this, except in-flight `claimed` findings. The merge-request row is kept as a tombstone (`findings_pruned`) so a later push reconciles existing GitLab discussions instead of duplicating them. |
 
 `PruneExpired` runs from `crev serve` (close/merge and an hourly ticker),
 not from `Open`.
@@ -284,7 +284,7 @@ Not set in `Default()`; helpers supply constants when omitted.
 | `secret_token_env` | `CREV_WEBHOOK_SECRET` | Env that holds the webhook secret. |
 | `workers` | 2 | Rejected. |
 | `queue_size` | 32 | Rejected. Full queue returns 503. |
-| `shutdown_grace` | `60s` | Rejected. Shutdown waits for in-flight workers after cancel. |
+| `shutdown_grace` | `60s` | Rejected. After this wait, in-flight jobs are cancelled and the server waits the same duration again. A job that still ignores cancellation is logged (project and `mr_iid`) and shutdown returns; the store is left open until process exit. |
 | `job_timeout` | `10m` | Rejected. Hang-kill, not a promise every pass finishes. Default triage 80 × executor concurrency 2 × 90s plus architecture 90s plus verify 60s is about an hour. A timeout publishes **nothing**. Startup warns when `job_timeout` is below that budget. Raise it for large MRs. |
 | `projects` | empty | Map `path_with_namespace` → local checkout. See [gitlab-setup.md](gitlab-setup.md). |
 

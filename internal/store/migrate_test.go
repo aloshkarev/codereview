@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMigrateFromEmptyAndIdempotent(t *testing.T) {
@@ -118,5 +119,45 @@ func TestOpenUnreadableDatabaseFailsClearly(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), path) {
 		t.Errorf("error %q does not name path %q", err, path)
+	}
+}
+
+func TestMigrateFromV1AddsFindingsPrunedColumn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v1.db")
+	db, err := sql.Open("sqlite", fileDSN(path, time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE schema_version (version INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	for i, stmt := range migrations[0] {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("v1 statement %d: %v", i, err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO schema_version (version) VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open v1 database: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	var v int
+	if err := st.db.QueryRowContext(ctx(), `SELECT version FROM schema_version`).Scan(&v); err != nil {
+		t.Fatal(err)
+	}
+	if v != currentSchemaVersion {
+		t.Fatalf("version = %d, want %d", v, currentSchemaVersion)
+	}
+	var name string
+	err = st.db.QueryRowContext(ctx(), `SELECT name FROM pragma_table_info('merge_requests') WHERE name = 'findings_pruned'`).Scan(&name)
+	if err != nil {
+		t.Fatalf("findings_pruned column missing after v1→v2: %v", err)
 	}
 }

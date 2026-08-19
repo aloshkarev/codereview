@@ -1,5 +1,13 @@
 # GitLab setup
 
+## Requirements
+
+crev ingest uses paginated `GET .../merge_requests/:iid/diffs`, which
+exists from **GitLab 15.7**. `crev doctor` fails `gitlab.api` when the
+instance version is older. A runtime 404 on `/diffs` after the merge
+request itself was fetched names that same 15.7 requirement instead of
+an unexplained not-found.
+
 ## Token
 
 Create a project or group access token (or a bot user PAT) with scope
@@ -13,7 +21,8 @@ Set the value in the environment named by `gitlab.token_env` (default
 
 `gitlab.New` refuses an empty URL or an empty token. `crev doctor` fails
 `gitlab.token` when the env is unset; `gitlab.api` is SKIP without a token
-and FAIL if the token is set but `/api/v4/version` is unreachable.
+and FAIL if the token is set but `/api/v4/version` is unreachable, or if
+the instance is older than GitLab 15.7.
 
 ## CI job
 
@@ -162,6 +171,15 @@ default caps is about **62.5 minutes**. A timeout aborts before publish.
 Startup logs a warning when the timeout is below that budget. Raise
 `job_timeout` for large merge requests; leaving it at 10m is a hang-kill
 for a wedged LLM, not a promise that every pass finishes.
+
+## Limitations
+
+- **Path rename.** Fingerprints include path. Renaming a file produces a
+  new fingerprint, so the next publish posts a new inline comment and
+  resolves the old discussion. Line shifts on the same path do not.
+- **`job_timeout` versus the pass budget** is documented above. The
+  default 10 minutes is a hang-kill; the worst-case pass budget is about
+  62.5 minutes. Startup warns when the timeout is below that budget.
 
 ## Commit status
 
