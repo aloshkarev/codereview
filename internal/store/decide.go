@@ -22,7 +22,10 @@ const (
 
 	// ActionUpdate: stored row exists, fingerprint is still in the report, and
 	// path/line/severity changed or status was resolved (regression). T19 PUTs
-	// the note / unresolves using Previous GitLab ids, then RecordPublished.
+	// the note using Previous GitLab ids, then RecordPublished. Send
+	// resolved=false only when Previous.Status is resolved (the finding
+	// regressed). A line/path/severity change of a published row must not
+	// unresolve a thread a human closed.
 	ActionUpdate Action = "update"
 
 	// ActionSkip: published and unchanged, or dismissed by a human. T19 must
@@ -35,22 +38,32 @@ const (
 	ActionResolve Action = "resolve"
 
 	// ActionReconcile: stored row is claimed (or otherwise has empty GitLab
-	// ids), or the merge request is a prune tombstone whose finding rows
-	// were deleted after max_open_age. T19 must not post blindly. Search
-	// MR discussions for FingerprintMarker(Previous.Fingerprint, or
-	// Finding.Fingerprint when Previous is empty), then:
+	// ids), or Decision.RecoverOnly is set because the merge request is a
+	// prune tombstone (published rows dropped after GitLab confirmed the
+	// MR closed, plus max_age). T19 must not post blindly. Search MR
+	// discussions once per Publish for FingerprintMarker(Previous.Fingerprint,
+	// or Finding.Fingerprint when Previous is empty), then:
 	//
-	//   - Finding present: marker found → RecordPublished with those ids;
-	//     marker missing → treat as post (claim already held) and
-	//     RecordPublished after create.
-	//   - Finding is the zero value (the finding disappeared): marker found →
-	//     resolve that discussion then ConfirmResolved; marker missing →
-	//     ConfirmResolved with no HTTP.
+	//   - Finding present, RecoverOnly false (crash claim): marker found →
+	//     RecordPublished, or ConfirmDismissed if the GitLab thread is
+	//     already resolved; marker missing → treat as post (claim already
+	//     held) and RecordPublished after create.
+	//   - Finding present, RecoverOnly true (tombstone): marker found → same
+	//     as crash hit; marker missing → do not post (a human may have
+	//     deleted the thread). ConfirmDismissed so the next Decide skips.
+	//   - Finding is the zero value (a stored claimed row whose finding
+	//     disappeared): marker found → resolve that discussion then
+	//     ConfirmResolved; marker missing → ConfirmResolved with no HTTP.
 	//
-	// This is the only action that recovers a comment posted then unconfirmed
-	// when the store has no ids, including after stale-open prune. A
-	// dedicated action would be dropped by a switch that handles only
-	// post/update/skip/resolve.
+	// Tombstone reconcile applies only to fingerprints in the current
+	// report. After prune there are no stored published rows, so
+	// disappeared findings are not resolved from GitLab. Crash reconcile
+	// of a claimed row still searches and resolves. Dismissed and resolved
+	// rows survive prune and never take this path.
+	//
+	// This is the only action that recovers a comment posted then
+	// unconfirmed when the store has no ids. A dedicated action would be
+	// dropped by a switch that handles only post/update/skip/resolve.
 	ActionReconcile Action = "reconcile"
 )
 
@@ -70,10 +83,14 @@ type DecideInput struct {
 // fingerprint is absent (resolve, or reconcile of a claimed row whose finding
 // disappeared). Previous is the stored row for update, skip, resolve, and
 // reconcile.
+// RecoverOnly is true when Action is reconcile because the merge request is
+// a prune tombstone, not a crash claim. T19 must not treat a missing marker
+// as post: that is how a human-deleted discussion would be duplicated.
 type Decision struct {
-	Action   Action
-	Finding  model.Finding
-	Previous PublishedFinding
+	Action      Action
+	Finding     model.Finding
+	Previous    PublishedFinding
+	RecoverOnly bool
 }
 
 // FingerprintMarker returns the HTML comment T19 must embed in every created
@@ -193,7 +210,7 @@ func planDecisions(in DecideInput, stored []PublishedFinding, findingsPruned boo
 		p, ok := prev[f.Fingerprint]
 		if !ok {
 			if findingsPruned {
-				out = append(out, Decision{Action: ActionReconcile, Finding: f})
+				out = append(out, Decision{Action: ActionReconcile, Finding: f, RecoverOnly: true})
 				continue
 			}
 			out = append(out, Decision{Action: ActionPost, Finding: f})

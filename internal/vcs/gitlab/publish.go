@@ -99,6 +99,9 @@ func (c *Client) ListMergeRequestDiscussions(ctx context.Context, project string
 		if resp == nil || resp.NextPage == 0 {
 			return all, nil
 		}
+		if resp.NextPage == page {
+			return nil, fmt.Errorf("list mr discussions: GitLab discussions pagination did not advance")
+		}
 		page = resp.NextPage
 	}
 }
@@ -150,9 +153,16 @@ func discussionIDs(d *gogitlab.Discussion) (string, int) {
 	return d.ID, note
 }
 
-func FindDiscussionMarker(discussions []*gogitlab.Discussion, marker string) (discussionID string, noteID int, ok bool) {
+// MarkerHit is the GitLab discussion recovered by FingerprintMarker search.
+type MarkerHit struct {
+	DiscussionID string
+	NoteID       int
+	Resolved     bool
+}
+
+func FindDiscussionMarker(discussions []*gogitlab.Discussion, marker string) (MarkerHit, bool) {
 	if marker == "" {
-		return "", 0, false
+		return MarkerHit{}, false
 	}
 	for _, d := range discussions {
 		if d == nil {
@@ -160,9 +170,13 @@ func FindDiscussionMarker(discussions []*gogitlab.Discussion, marker string) (di
 		}
 		for _, n := range d.Notes {
 			if n != nil && strings.Contains(n.Body, marker) {
-				return d.ID, int(n.ID), true
+				return MarkerHit{
+					DiscussionID: d.ID,
+					NoteID:       int(n.ID),
+					Resolved:     n.Resolved,
+				}, true
 			}
 		}
 	}
-	return "", 0, false
+	return MarkerHit{}, false
 }

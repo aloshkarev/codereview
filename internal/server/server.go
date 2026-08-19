@@ -28,6 +28,9 @@ type Config struct {
 	// Zero means one hour. Tests set a short interval so age-based
 	// deletion is observable without waiting for the production ticker.
 	PruneInterval time.Duration
+	// MRStateLookup asks GitLab whether a stale-open merge request is
+	// still open. Nil fails safe: finding rows are kept.
+	MRStateLookup store.MRStateLookup
 }
 
 // Runner runs one merge-request review. Production is a thin adapter over
@@ -301,7 +304,7 @@ func (s *Server) pruneLoop() {
 			return
 		case <-ticker.C:
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			_, err := s.store.PruneExpired(ctx)
+			_, err := s.store.PruneExpiredVerified(ctx, s.cfg.MRStateLookup)
 			cancel()
 			if err != nil {
 				s.log.Error("prune expired", "err", err)

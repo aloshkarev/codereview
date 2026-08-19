@@ -534,3 +534,68 @@ func fileByOldPath(cs *model.ChangeSet, path string) (*model.FileChange, bool) {
 	}
 	return nil, false
 }
+
+func TestMergeRequestStateOpenedClosedMerged(t *testing.T) {
+	cases := []struct {
+		body string
+		want string
+	}{
+		{`{"iid":7,"state":"opened"}`, "opened"},
+		{`{"iid":7,"state":"closed"}`, "closed"},
+		{`{"iid":7,"state":"merged"}`, "merged"},
+	}
+	for _, tc := range cases {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		c := newTestClient(t, srv)
+		got, err := c.MergeRequestState(context.Background(), testProject, 7)
+		srv.Close()
+		fatalErr(t, "MergeRequestState", err)
+		if got != tc.want {
+			t.Errorf("state=%q want %q", got, tc.want)
+		}
+	}
+}
+
+func TestMergeRequestState404IsClosed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"message":"404 Merge Request Not Found"}`)
+	}))
+	t.Cleanup(srv.Close)
+	c := newTestClient(t, srv)
+	got, err := c.MergeRequestState(context.Background(), testProject, 7)
+	fatalErr(t, "MergeRequestState 404", err)
+	if got != "closed" {
+		t.Fatalf("404 state = %q, want closed", got)
+	}
+}
+
+func TestMergeRequestState401IsError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"message":"401 Unauthorized"}`)
+	}))
+	t.Cleanup(srv.Close)
+	c := newTestClient(t, srv)
+	_, err := c.MergeRequestState(context.Background(), testProject, 7)
+	assertNoToken(t, err)
+}
+
+func TestListMergeRequestDiscussionsStuckPage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Page", "1")
+		w.Header().Set("X-Next-Page", "1")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	t.Cleanup(srv.Close)
+	c := newTestClient(t, srv)
+	_, err := c.ListMergeRequestDiscussions(context.Background(), testProject, 7)
+	assertNoToken(t, err)
+	if err == nil || !strings.Contains(err.Error(), "pagination did not advance") {
+		t.Fatalf("error = %v, want pagination did not advance", err)
+	}
+}

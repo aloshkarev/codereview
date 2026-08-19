@@ -268,8 +268,8 @@ SAST `scan.status` is always `success` (GitLab's enum). Honesty goes in
 | `enabled` | `true` | `false` skips opening the database. |
 | `path` | `.crev/state.db` | Required non-empty when enabled. Overridden by `CREV_STORE_PATH`. |
 | `busy_timeout` | `5s` | Must be positive if set. |
-| `prune.max_age` | `720h` | Closed rows after `MarkClosed`. Must be positive if set. |
-| `prune.max_open_age` | `720h` | Finding and run rows for open merge requests with `last_seen_at` older than this, except in-flight `claimed` findings. The merge-request row is kept as a tombstone (`findings_pruned`) so a later push reconciles existing GitLab discussions instead of duplicating them. |
+| `prune.max_age` | `720h` | Closed merge requests after `MarkClosed`. Published finding rows are dropped; dismissed and resolved rows stay; the merge-request row is kept as a tombstone so comments cannot be duplicated later. Must be positive if set. |
+| `prune.max_open_age` | `720h` | Open merge requests with `last_seen_at` older than this are checked against GitLab. Closed or merged ones are marked closed and then follow `max_age`. Still-open ones keep their finding rows. Unreachable or unauthenticated GitLab keeps the rows. In-flight `claimed` findings are never deleted. |
 
 `PruneExpired` runs from `crev serve` (close/merge and an hourly ticker),
 not from `Open`.

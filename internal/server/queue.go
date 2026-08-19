@@ -227,7 +227,7 @@ func (s *Server) handleClose(ctx context.Context, j job) {
 		s.log.Error("mark closed", "project", j.project, "mr_iid", j.iid, "err", err)
 		return
 	}
-	if _, err := s.store.PruneExpired(ctx); err != nil {
+	if _, err := s.store.PruneExpiredVerified(ctx, s.cfg.MRStateLookup); err != nil {
 		s.log.Error("prune expired", "project", j.project, "mr_iid", j.iid, "err", err)
 	}
 }

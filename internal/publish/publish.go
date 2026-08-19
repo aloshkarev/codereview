@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"time"
 
+	gogitlab "gitlab.com/gitlab-org/api/client-go/v2"
+
 	"gitlab.local/tools/codereview/internal/config"
 	"gitlab.local/tools/codereview/internal/model"
 	"gitlab.local/tools/codereview/internal/report"
@@ -42,8 +44,10 @@ type gitLabPublisher struct {
 // every finding that did not. landed fingerprints have a live discussion
 // that still represents them; reasons explain misses.
 type publishRun struct {
-	landed  map[string]struct{}
-	reasons map[string]string
+	landed            map[string]struct{}
+	reasons           map[string]string
+	discussions       []*gogitlab.Discussion
+	discussionsLoaded bool
 }
 
 func newPublishRun() *publishRun {
@@ -269,8 +273,12 @@ func (p *gitLabPublisher) handleUpdate(ctx context.Context, rep *report.Report, 
 		return nil
 	}
 	body := FindingBody(d.Finding)
-	unresolved := false
-	err := p.cl.UpdateMergeRequestDiscussionNote(ctx, rep.ProjectPath, rep.MRIID, d.Previous.DiscussionID, d.Previous.NoteID, body, &unresolved)
+	var resolved *bool
+	if d.Previous.Status == store.StatusResolved {
+		unresolved := false
+		resolved = &unresolved
+	}
+	err := p.cl.UpdateMergeRequestDiscussionNote(ctx, rep.ProjectPath, rep.MRIID, d.Previous.DiscussionID, d.Previous.NoteID, body, resolved)
 	if err != nil {
 		if isFatal(err, true) {
 			run.miss(d.Finding, "inline update failed")
@@ -313,6 +321,21 @@ func (p *gitLabPublisher) handleResolve(ctx context.Context, rep *report.Report,
 	return nil
 }
 
+func (p *gitLabPublisher) mergeRequestDiscussions(ctx context.Context, rep *report.Report, run *publishRun) ([]*gogitlab.Discussion, error) {
+	if run != nil && run.discussionsLoaded {
+		return run.discussions, nil
+	}
+	list, err := p.cl.ListMergeRequestDiscussions(ctx, rep.ProjectPath, rep.MRIID)
+	if err != nil {
+		return nil, err
+	}
+	if run != nil {
+		run.discussions = list
+		run.discussionsLoaded = true
+	}
+	return list, nil
+}
+
 func (p *gitLabPublisher) handleReconcile(ctx context.Context, rep *report.Report, d store.Decision, out *Outcome, run *publishRun) error {
 	fp := d.Previous.Fingerprint
 	if fp == "" {
@@ -336,7 +359,7 @@ func (p *gitLabPublisher) handleReconcile(ctx context.Context, rep *report.Repor
 		}
 		return nil
 	}
-	list, err := p.cl.ListMergeRequestDiscussions(ctx, rep.ProjectPath, rep.MRIID)
+	list, err := p.mergeRequestDiscussions(ctx, rep, run)
 	if err != nil {
 		if isFatal(err, false) {
 			if present {
@@ -351,13 +374,21 @@ func (p *gitLabPublisher) handleReconcile(ctx context.Context, rep *report.Repor
 		}
 		return nil
 	}
-	id, note, found := gitlab.FindDiscussionMarker(list, store.FingerprintMarker(fp))
+	hit, found := gitlab.FindDiscussionMarker(list, store.FingerprintMarker(fp))
 	switch {
 	case present && found:
 		f := d.Finding
-		if err := p.record(ctx, rep, f, id, note); err != nil {
+		if err := p.record(ctx, rep, f, hit.DiscussionID, hit.NoteID); err != nil {
 			run.miss(f, "inline reconcile failed")
 			return fmt.Errorf("publish reconcile confirm: %w", err)
+		}
+		if hit.Resolved {
+			if err := p.st.ConfirmDismissed(ctx, rep.ProjectPath, rep.MRIID, f.Fingerprint); err != nil {
+				run.miss(f, "inline reconcile failed")
+				return fmt.Errorf("publish reconcile confirm dismissed: %w", err)
+			}
+			out.InlineSkipped++
+			return nil
 		}
 		if p.canPlaceInline(f) {
 			out.InlineUpdated++
@@ -367,9 +398,18 @@ func (p *gitLabPublisher) handleReconcile(ctx context.Context, rep *report.Repor
 		}
 		return nil
 	case present && !found:
+		if d.RecoverOnly {
+			if err := p.st.ConfirmDismissed(ctx, rep.ProjectPath, rep.MRIID, fp); err != nil {
+				run.miss(d.Finding, "inline reconcile failed")
+				return fmt.Errorf("publish reconcile confirm deleted: %w", err)
+			}
+			out.InlineSkipped++
+			run.miss(d.Finding, "discussion deleted")
+			return nil
+		}
 		return p.handlePost(ctx, rep, d, out, run)
 	case !present && found:
-		if err := p.cl.ResolveMergeRequestDiscussion(ctx, rep.ProjectPath, rep.MRIID, id, true); err != nil {
+		if err := p.cl.ResolveMergeRequestDiscussion(ctx, rep.ProjectPath, rep.MRIID, hit.DiscussionID, true); err != nil {
 			if isFatal(err, true) {
 				return fmt.Errorf("publish reconcile resolve: %w", err)
 			}

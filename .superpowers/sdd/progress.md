@@ -376,6 +376,28 @@ Task 22 fix: complete (see task-22-fix-report.md)
 
 PLAN COMPLETE: tasks 1–22 (including review-fix rounds) are done.
 
+Backlog fix: complete (see .superpowers/sdd/backlog-fix-report.md)
+  Three deferred defects after the twenty-two tasks.
+  Defect 1: PruneStaleOpen keeps a merge_requests tombstone (findings_pruned)
+  and deletes finding/run rows. DecideAndClaim returns reconcile, not post.
+  E2E: discussion POSTs 1 before prune, 1 after (GET discussions recovered
+  the marker). Growth: 40 stale + 5 live + 8 closed-aged → 45 MR rows, 20
+  finding rows, 0 runs. Twelve-push still 4 POSTs / 33 HTTP.
+  Defect 2: after ShutdownGrace, cancel, wait one more grace, then log
+  project/mr_iid and leave the store open. Hung job no longer blocks Run.
+  Defect 3: doctor FAILs gitlab.api below 15.7; diffs 404 names 15.7.
+  Residual limitations (rename fingerprint, 10m vs ~62.5m job_timeout)
+  re-documented. -race store+server+publish; -count=5 concurrency tests.
+
+Backlog fix 2: complete (see .superpowers/sdd/backlog-fix-2-report.md)
+  Stale-open prune asks GitLab; still-open MRs keep finding rows; closed
+  ones MarkClosed then tombstone after max_age. Tombstone never expires.
+  RecoverOnly miss does not post. Dismissed/resolved rows survive prune.
+  Reconcile lists discussions once per Publish. Growth: 53 MR / 20 findings
+  / 0 runs. Twelve-push still 4 POSTs / 33 HTTP. GitLab 401 fail-safe.
+
+
+
 
 
 

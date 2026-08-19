@@ -492,8 +492,8 @@ func TestShutdownAbandonsJobThatIgnoresCancellation(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("Run hung waiting for a job that ignores cancellation")
 	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-		t.Fatalf("Run took %s, want bounded shutdown (2× grace)", elapsed)
+	if elapsed := time.Since(start); elapsed > 2*40*time.Millisecond+100*time.Millisecond {
+		t.Fatalf("Run took %s, want bounded shutdown (2× grace + 100ms slack)", elapsed)
 	}
 	logMu.Lock()
 	logged := logBuf.String()

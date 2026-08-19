@@ -468,25 +468,33 @@ func actionsOf(decs []Decision) []Action {
 	return out
 }
 
+func forceTombstone(t *testing.T, st *Store, project string, iid int) {
+	t.Helper()
+	if err := st.MarkClosed(ctx(), project, iid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET closed_at = 1 WHERE project_path = ? AND mr_iid = ?`, project, iid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PruneOlderThan(ctx(), time.Unix(100, 0)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDecideAfterStaleOpenPruneReconcilesInsteadOfPost(t *testing.T) {
 	st := openTemp(t)
 	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
 	if err := st.RecordPublished(ctx(), published(a, "p", 1, "h1")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "p"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.PruneStaleOpen(ctx(), time.Unix(100, 0)); err != nil {
-		t.Fatal(err)
-	}
+	forceTombstone(t, st, "p", 1)
 
 	dry, err := st.Decide(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: []model.Finding{a}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(dry) != 1 || dry[0].Action != ActionReconcile {
-		t.Fatalf("dry-run after prune = %v, want reconcile so the marker is searched", actionsOf(dry))
+	if len(dry) != 1 || dry[0].Action != ActionReconcile || !dry[0].RecoverOnly {
+		t.Fatalf("dry-run after prune = %v recoverOnly=%v, want reconcile recover-only", actionsOf(dry), len(dry) == 1 && dry[0].RecoverOnly)
 	}
 	if _, ok, err := st.AlreadyPublished(ctx(), "p", 1, a.Fingerprint); err != nil || ok {
 		t.Fatalf("dry-run wrote a row: ok=%v err=%v", ok, err)
@@ -496,11 +504,11 @@ func TestDecideAfterStaleOpenPruneReconcilesInsteadOfPost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(decs) != 1 || decs[0].Action != ActionReconcile {
-		t.Fatalf("after prune = %v, want reconcile (not post)", actionsOf(decs))
+	if len(decs) != 1 || decs[0].Action != ActionReconcile || !decs[0].RecoverOnly {
+		t.Fatalf("after prune = %v recoverOnly=%v, want reconcile recover-only (not post)", actionsOf(decs), len(decs) == 1 && decs[0].RecoverOnly)
 	}
 	if decs[0].Finding.Fingerprint != a.Fingerprint {
-		t.Fatal("Finding must be present so T19 searches then re-posts only if the marker is gone")
+		t.Fatal("Finding must be present so T19 searches; a miss must not post")
 	}
 	if decs[0].Previous.Status != StatusClaimed {
 		t.Errorf("Previous.Status = %s, want claimed (claim-before-GitLab)", decs[0].Previous.Status)
@@ -523,12 +531,7 @@ func TestDecideAfterPruneRecordedFindingSkips(t *testing.T) {
 	if err := st.RecordPublished(ctx(), published(a, "p", 1, "h1")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "p"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.PruneStaleOpen(ctx(), time.Unix(100, 0)); err != nil {
-		t.Fatal(err)
-	}
+	forceTombstone(t, st, "p", 1)
 	if _, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: []model.Finding{a}}); err != nil {
 		t.Fatal(err)
 	}
@@ -544,24 +547,56 @@ func TestDecideAfterPruneRecordedFindingSkips(t *testing.T) {
 	}
 }
 
-func TestDecideNewFindingOnPruneTombstoneReconciles(t *testing.T) {
+func TestDecideNewFindingOnPruneTombstoneReconcilesRecoverOnly(t *testing.T) {
 	st := openTemp(t)
 	old := finding("r", "a.go", "x", 1, model.SeverityInfo)
 	if err := st.RecordPublished(ctx(), published(old, "p", 1, "h1")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "p"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.PruneStaleOpen(ctx(), time.Unix(100, 0)); err != nil {
-		t.Fatal(err)
-	}
+	forceTombstone(t, st, "p", 1)
 	fresh := finding("r2", "b.go", "y", 2, model.SeverityMinor)
 	decs, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: []model.Finding{fresh}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(decs) != 1 || decs[0].Action != ActionReconcile {
-		t.Fatalf("new finding on tombstone = %v, want reconcile (search, then post if no marker)", actionsOf(decs))
+	if len(decs) != 1 || decs[0].Action != ActionReconcile || !decs[0].RecoverOnly {
+		t.Fatalf("new finding on tombstone = %v recoverOnly=%v, want reconcile recover-only (search, miss must not post)", actionsOf(decs), len(decs) == 1 && decs[0].RecoverOnly)
+	}
+}
+
+func TestDecideTombstoneOmitsAbsentFingerprints(t *testing.T) {
+	st := openTemp(t)
+	old := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(old, "p", 1, "h1")); err != nil {
+		t.Fatal(err)
+	}
+	forceTombstone(t, st, "p", 1)
+	decs, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: nil})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 0 {
+		t.Fatalf("empty report after tombstone = %v, want no absent-finding reconcile", actionsOf(decs))
+	}
+}
+
+func TestDecideDismissedSurvivesClosedTombstone(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(a, "p", 1, "h1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ConfirmDismissed(ctx(), "p", 1, a.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	forceTombstone(t, st, "p", 1)
+	shifted := a
+	shifted.Line = 40
+	decs, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: []model.Finding{shifted}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 1 || decs[0].Action != ActionSkip {
+		t.Fatalf("dismissed after tombstone = %v, want skip", actionsOf(decs))
 	}
 }

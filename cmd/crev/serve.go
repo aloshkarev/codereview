@@ -54,7 +54,7 @@ func newServeCmd(flags *rootFlags) *cobra.Command {
 					"worst_case_budget", budget.String())
 			}
 			var srv *server.Server
-			runner, closer, err := newServeRunner(cfg, log)
+			runner, closer, lookup, err := newServeRunner(cfg, log)
 			if err != nil {
 				return &exitError{code: 2, msg: err.Error()}
 			}
@@ -73,6 +73,7 @@ func newServeCmd(flags *rootFlags) *cobra.Command {
 				QueueSize:      cfg.Server.QueueCap(),
 				ShutdownGrace:  cfg.Server.Grace(),
 				JobTimeout:     cfg.Server.Timeout(),
+				MRStateLookup:  lookup,
 			}, cfg, runner, log)
 			if err != nil {
 				return &exitError{code: 2, msg: err.Error()}
@@ -92,12 +93,12 @@ func newServeCmd(flags *rootFlags) *cobra.Command {
 	return cmd
 }
 
-func newServeRunner(cfg *config.Config, log *slog.Logger) (server.Runner, func(skipStore bool), error) {
+func newServeRunner(cfg *config.Config, log *slog.Logger) (server.Runner, func(skipStore bool), store.MRStateLookup, error) {
 	parser := lang.NewParser()
 	completer, err := llm.NewOpenAI(cfg.LLM, cfg.LLMAPIKey(os.Getenv), log)
 	if err != nil {
 		parser.Close()
-		return nil, nil, fmt.Errorf("serve llm: %w", err)
+		return nil, nil, nil, fmt.Errorf("serve llm: %w", err)
 	}
 	var gl *gitlab.Client
 	if tok := cfg.GitLabToken(os.Getenv); tok != "" && cfg.GitLab.URL != "" {
@@ -105,7 +106,7 @@ func newServeRunner(cfg *config.Config, log *slog.Logger) (server.Runner, func(s
 		if err != nil {
 			_ = completer.Close()
 			parser.Close()
-			return nil, nil, fmt.Errorf("serve gitlab: %w", err)
+			return nil, nil, nil, fmt.Errorf("serve gitlab: %w", err)
 		}
 	}
 	var st *store.Store
@@ -114,7 +115,7 @@ func newServeRunner(cfg *config.Config, log *slog.Logger) (server.Runner, func(s
 		if err != nil {
 			_ = completer.Close()
 			parser.Close()
-			return nil, nil, fmt.Errorf("serve store: %w", err)
+			return nil, nil, nil, fmt.Errorf("serve store: %w", err)
 		}
 	}
 	runner := func(ctx context.Context, project string, mrIID int) error {
@@ -135,5 +136,15 @@ func newServeRunner(cfg *config.Config, log *slog.Logger) (server.Runner, func(s
 		_ = completer.Close()
 		parser.Close()
 	}
-	return runner, closer, nil
+	var lookup store.MRStateLookup
+	if gl != nil {
+		lookup = func(ctx context.Context, project string, iid int) (store.MRState, error) {
+			state, err := gl.MergeRequestState(ctx, project, iid)
+			if err != nil {
+				return "", err
+			}
+			return store.MRState(state), nil
+		}
+	}
+	return runner, closer, lookup, nil
 }

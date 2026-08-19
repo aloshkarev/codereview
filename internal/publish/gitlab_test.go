@@ -1370,21 +1370,24 @@ func TestPublishAfterStaleOpenPruneDoesNotDuplicateDiscussion(t *testing.T) {
 	}
 
 	backdateOpenMergeRequest(t, path, rep.ProjectPath, rep.MRIID)
-	n, err := st.PruneStaleOpen(context.Background(), time.Unix(100, 0))
+	n, err := st.PruneStaleOpenVerified(context.Background(), time.Unix(100, 0), func(context.Context, string, int) (store.MRState, error) {
+		return store.MRStateOpened, nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n < 1 {
-		t.Fatalf("PruneStaleOpen deleted %d finding rows, want at least 1", n)
+	if n != 0 {
+		t.Fatalf("still-open prune marked closed = %d, want 0", n)
 	}
 	left, err := st.PublishedFor(context.Background(), rep.ProjectPath, rep.MRIID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(left) != 0 {
-		t.Fatalf("finding rows remain after prune: %d", len(left))
+	if len(left) != 1 {
+		t.Fatalf("still-open prune dropped finding rows: %d", len(left))
 	}
 
+	getsBefore := cap.count(http.MethodGet, "/discussions")
 	if _, err := p.Publish(context.Background(), rep); err != nil {
 		t.Fatalf("second publish after prune: %v", err)
 	}
@@ -1392,11 +1395,302 @@ func TestPublishAfterStaleOpenPruneDoesNotDuplicateDiscussion(t *testing.T) {
 	if after != before {
 		t.Fatalf("discussion POSTs after prune+republish = %d, want %d (no duplicate); methods=%v", after, before, cap.methods())
 	}
-	if cap.count(http.MethodGet, "/discussions") < 1 {
-		t.Fatalf("second publish must search discussions: %v", cap.methods())
+	if cap.count(http.MethodGet, "/discussions") != getsBefore {
+		t.Fatalf("still-open republish must skip without listing discussions: %v", cap.methods())
 	}
 	t.Logf("discussion POSTs before prune=%d after prune+republish=%d GET /discussions=%d HTTP=%v",
 		before, after, cap.count(http.MethodGet, "/discussions"), cap.methods())
+}
+
+func TestPublishDismissedFindingNeverUnresolvesAfterPrune(t *testing.T) {
+	cap, st, path, p := publishWithLiveDiscussions(t)
+	f := namedFinding("fp-dismissed", 12)
+	if _, err := p.Publish(context.Background(), baseReport(f)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ConfirmDismissed(context.Background(), "group/proj", 7, f.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	pruneStillOpen(t, st, path, "group/proj", 7)
+	shifted := namedFinding("fp-dismissed", 40)
+	if _, err := p.Publish(context.Background(), baseReport(shifted)); err != nil {
+		t.Fatal(err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 1 {
+		t.Fatalf("discussion POSTs = %d, want 1; %v", cap.count(http.MethodPost, "/discussions"), cap.methods())
+	}
+	if n := countResolvedFalse(t, cap); n != 0 {
+		t.Fatalf("resolved=false PUTs = %d, want 0 (dismissed must not unresolve)", n)
+	}
+	row, ok, err := st.AlreadyPublished(context.Background(), "group/proj", 7, f.Fingerprint)
+	if err != nil || !ok || row.Status != store.StatusDismissed {
+		t.Fatalf("store after prune+shift: ok=%v status=%s err=%v", ok, row.Status, err)
+	}
+}
+
+func TestPublishDeletedDiscussionDoesNotGetSecondComment(t *testing.T) {
+	cap := &captured{}
+	path := filepath.Join(t.TempDir(), "state.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	var (
+		mu          sync.Mutex
+		discussions []map[string]any
+	)
+	h := muxOK(cap, liveDiscussionHandler(t, &mu, &discussions, nil))
+	p := newPublisher(t, h, st, onPublish(t))
+	f := namedFinding("fp-deleted", 12)
+	if _, err := p.Publish(context.Background(), baseReport(f)); err != nil {
+		t.Fatal(err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 1 {
+		t.Fatalf("first POST = %d", cap.count(http.MethodPost, "/discussions"))
+	}
+	mu.Lock()
+	discussions = nil
+	mu.Unlock()
+	tombstoneClosedAged(t, st, path, "group/proj", 7)
+	if _, err := p.Publish(context.Background(), baseReport(f)); err != nil {
+		t.Fatal(err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 1 {
+		t.Fatalf("deleted discussion was re-posted: POSTs=%d methods=%v", cap.count(http.MethodPost, "/discussions"), cap.methods())
+	}
+	if cap.count(http.MethodGet, "/discussions") != 1 {
+		t.Fatalf("tombstone republish GET /discussions = %d, want 1; %v", cap.count(http.MethodGet, "/discussions"), cap.methods())
+	}
+}
+
+func TestPublishResolvedDiscussionNotReopenedUnlessRegression(t *testing.T) {
+	cap := &captured{}
+	path := filepath.Join(t.TempDir(), "state.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	var (
+		mu          sync.Mutex
+		discussions []map[string]any
+	)
+	h := muxOK(cap, liveDiscussionHandler(t, &mu, &discussions, nil))
+	p := newPublisher(t, h, st, onPublish(t))
+	f := namedFinding("fp-resolved", 12)
+	if _, err := p.Publish(context.Background(), baseReport(f)); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if len(discussions) != 1 {
+		mu.Unlock()
+		t.Fatal("expected one discussion")
+	}
+	notes, _ := discussions[0]["notes"].([]map[string]any)
+	notes[0]["resolved"] = true
+	mu.Unlock()
+	pruneStillOpen(t, st, path, "group/proj", 7)
+	shifted := namedFinding("fp-resolved", 40)
+	if _, err := p.Publish(context.Background(), baseReport(shifted)); err != nil {
+		t.Fatal(err)
+	}
+	if n := countResolvedFalse(t, cap); n != 0 {
+		t.Fatalf("line shift of published row sent resolved=false %d times; human-resolved thread must stay resolved", n)
+	}
+	if err := st.ConfirmResolved(context.Background(), "group/proj", 7, f.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	regressed := namedFinding("fp-resolved", 41)
+	if _, err := p.Publish(context.Background(), baseReport(regressed)); err != nil {
+		t.Fatal(err)
+	}
+	if n := countResolvedFalse(t, cap); n != 1 {
+		t.Fatalf("regression resolved=false PUTs = %d, want 1; %v", n, cap.methods())
+	}
+}
+
+func TestPublishNeverPublishedFindingPostedOnceAfterOpenPrune(t *testing.T) {
+	cap, st, path, p := publishWithLiveDiscussions(t)
+	if err := st.MarkOpen(context.Background(), "group/proj", 7); err != nil {
+		t.Fatal(err)
+	}
+	pruneStillOpen(t, st, path, "group/proj", 7)
+	f := namedFinding("fp-new", 12)
+	if _, err := p.Publish(context.Background(), baseReport(f)); err != nil {
+		t.Fatal(err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 1 {
+		t.Fatalf("never-published POSTs = %d, want 1; %v", cap.count(http.MethodPost, "/discussions"), cap.methods())
+	}
+	if _, err := p.Publish(context.Background(), baseReport(f)); err != nil {
+		t.Fatal(err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 1 {
+		t.Fatalf("second publish duplicated never-published finding: %v", cap.methods())
+	}
+}
+
+func TestPublishTombstoneReconcileListsDiscussionsOnce(t *testing.T) {
+	cap := &captured{}
+	path := filepath.Join(t.TempDir(), "state.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	var (
+		mu          sync.Mutex
+		discussions []map[string]any
+	)
+	h := muxOK(cap, liveDiscussionHandler(t, &mu, &discussions, nil))
+	p := newPublisher(t, h, st, onPublish(t))
+	var findings []model.Finding
+	for i := 0; i < 8; i++ {
+		findings = append(findings, namedFinding(fmt.Sprintf("fp-many-%d", i), 10+i))
+	}
+	if _, err := p.Publish(context.Background(), baseReport(findings...)); err != nil {
+		t.Fatal(err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 8 {
+		t.Fatalf("first publish POSTs = %d, want 8", cap.count(http.MethodPost, "/discussions"))
+	}
+	tombstoneClosedAged(t, st, path, "group/proj", 7)
+	getsBefore := cap.count(http.MethodGet, "/discussions")
+	if _, err := p.Publish(context.Background(), baseReport(findings...)); err != nil {
+		t.Fatal(err)
+	}
+	gets := cap.count(http.MethodGet, "/discussions") - getsBefore
+	if gets != 1 {
+		t.Fatalf("reconcile GET /discussions = %d, want 1 for 8 findings; %v", gets, cap.methods())
+	}
+	if cap.count(http.MethodPost, "/discussions") != 8 {
+		t.Fatalf("tombstone republish POSTs = %d, want 8 (no duplicates)", cap.count(http.MethodPost, "/discussions"))
+	}
+	t.Logf("reconcile API cost: 8 findings GET /discussions before=unbounded(8) after=%d", gets)
+}
+
+func publishWithLiveDiscussions(t *testing.T) (*captured, *store.Store, string, Publisher) {
+	t.Helper()
+	cap := &captured{}
+	path := filepath.Join(t.TempDir(), "state.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	var (
+		mu          sync.Mutex
+		discussions []map[string]any
+	)
+	h := muxOK(cap, liveDiscussionHandler(t, &mu, &discussions, nil))
+	return cap, st, path, newPublisher(t, h, st, onPublish(t))
+}
+
+func liveDiscussionHandler(t *testing.T, mu *sync.Mutex, discussions *[]map[string]any, onPost func()) func(http.ResponseWriter, *http.Request) bool {
+	t.Helper()
+	nextID := 0
+	return func(w http.ResponseWriter, r *http.Request) bool {
+		switch {
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/discussions") && !strings.Contains(r.URL.Path, "/notes"):
+			var payload map[string]any
+			if err := json.Unmarshal(mustReadBody(t, r), &payload); err != nil {
+				t.Fatalf("discussion POST json: %v", err)
+			}
+			body, _ := payload["body"].(string)
+			mu.Lock()
+			nextID++
+			id := fmt.Sprintf("disc-%d", nextID)
+			noteID := 100 + nextID
+			*discussions = append(*discussions, map[string]any{
+				"id": id,
+				"notes": []map[string]any{{
+					"id":       noteID,
+					"body":     body,
+					"resolved": false,
+				}},
+			})
+			n := nextID
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(discussionJSON(id, noteID, body)))
+			if onPost != nil {
+				onPost()
+			}
+			_ = n
+			return true
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/discussions"):
+			mu.Lock()
+			raw, err := json.Marshal(*discussions)
+			mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(raw)
+			return true
+		default:
+			return false
+		}
+	}
+}
+
+func pruneStillOpen(t *testing.T, st *store.Store, path, project string, iid int) {
+	t.Helper()
+	backdateOpenMergeRequest(t, path, project, iid)
+	n, err := st.PruneStaleOpenVerified(context.Background(), time.Unix(100, 0), func(context.Context, string, int) (store.MRState, error) {
+		return store.MRStateOpened, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("still-open prune marked closed = %d", n)
+	}
+}
+
+func tombstoneClosedAged(t *testing.T, st *store.Store, path, project string, iid int) {
+	t.Helper()
+	if err := st.MarkClosed(context.Background(), project, iid); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?mode=rw&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.ExecContext(context.Background(), `
+UPDATE merge_requests SET closed_at = 1 WHERE project_path = ? AND mr_iid = ?
+`, project, iid); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.PruneOlderThan(context.Background(), time.Unix(100, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("tombstone count = %d, want 1", n)
+	}
+}
+
+func countResolvedFalse(t *testing.T, cap *captured) int {
+	t.Helper()
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	n := 0
+	for i, r := range cap.reqs {
+		if r.Method != http.MethodPut || !strings.Contains(r.URL.Path, "/discussions/") || !strings.Contains(r.URL.Path, "/notes/") {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal(cap.bodies[i], &m); err != nil {
+			continue
+		}
+		if v, ok := m["resolved"]; ok && fmt.Sprint(v) == "false" {
+			n++
+		}
+	}
+	return n
 }
 
 func backdateOpenMergeRequest(t *testing.T, path, project string, iid int) {

@@ -1,7 +1,9 @@
 package store
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"testing"
 	"time"
@@ -41,6 +43,12 @@ func TestPruneClosedDeletesHistory(t *testing.T) {
 	}
 	if runs != 0 {
 		t.Errorf("runs remain = %d", runs)
+	}
+	if got := tableCount(t, st, "merge_requests"); got != 1 {
+		t.Fatalf("merge request tombstone missing: count=%d", got)
+	}
+	if !mergeRequestFindingsPruned(t, st, "p", 1) {
+		t.Fatal("findings_pruned unset after PruneClosed")
 	}
 }
 
@@ -104,7 +112,13 @@ func TestPruneOlderThanSkipsOpenEvenIfAncient(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(closedRows) != 0 {
-		t.Fatal("closed old MR was not pruned")
+		t.Fatal("closed old MR published rows were not pruned")
+	}
+	if got := tableCount(t, st, "merge_requests"); got != 2 {
+		t.Fatalf("closed MR tombstone was deleted: merge_requests=%d", got)
+	}
+	if !mergeRequestFindingsPruned(t, st, "closed/proj", 2) {
+		t.Fatal("closed MR tombstone missing findings_pruned")
 	}
 }
 
@@ -164,7 +178,59 @@ func TestClosedUnknownMergeRequest(t *testing.T) {
 	}
 }
 
-func TestPruneStaleOpenDeletesAbandonedOpenMergeRequest(t *testing.T) {
+func TestPruneStaleOpenWithoutLookupKeepsFindings(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(a, "stale/p", 1, "h")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "stale/p"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.PruneStaleOpen(ctx(), time.Unix(100, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("nil lookup pruned %d, want 0 (fail-safe)", n)
+	}
+	rows, err := st.PublishedFor(ctx(), "stale/p", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("fail-safe dropped finding rows: %d", len(rows))
+	}
+}
+
+func TestPruneStaleOpenLookupErrorKeepsFindings(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(a, "stale/p", 1, "h")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "stale/p"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.PruneStaleOpenVerified(ctx(), time.Unix(100, 0), func(context.Context, string, int) (MRState, error) {
+		return "", fmt.Errorf("gitlab 401 unauthorized")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("error lookup pruned %d, want 0 (fail-safe)", n)
+	}
+	rows, err := st.PublishedFor(ctx(), "stale/p", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("unauthenticated GitLab dropped finding rows: %d", len(rows))
+	}
+}
+
+func TestPruneStaleOpenVerifiedMarksClosedWhenGitLabSaysClosed(t *testing.T) {
 	st := openTemp(t)
 	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
 	if err := st.RecordPublished(ctx(), published(a, "stale/p", 1, "h")); err != nil {
@@ -176,28 +242,107 @@ func TestPruneStaleOpenDeletesAbandonedOpenMergeRequest(t *testing.T) {
 	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "stale/p"); err != nil {
 		t.Fatal(err)
 	}
-	n, err := st.PruneStaleOpen(ctx(), time.Unix(100, 0))
+	n, err := st.PruneStaleOpenVerified(ctx(), time.Unix(100, 0), closedLookup)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if n != 1 {
-		t.Errorf("pruned finding rows = %d, want 1", n)
+		t.Errorf("marked closed = %d, want 1", n)
+	}
+	closed, err := st.Closed(ctx(), "stale/p", 1)
+	if err != nil || !closed {
+		t.Fatalf("Closed after verify: closed=%v err=%v", closed, err)
 	}
 	rows, err := st.PublishedFor(ctx(), "stale/p", 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 0 {
-		t.Fatalf("stale open finding rows remain: %d", len(rows))
+	if len(rows) != 1 {
+		t.Fatalf("MarkClosed must not drop findings before max_age: %d", len(rows))
 	}
-	if got := tableCount(t, st, "merge_requests"); got != 1 {
-		t.Fatalf("merge request tombstone missing: count=%d", got)
+}
+
+func TestPruneStaleOpenVerifiedKeepsStillOpen(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(a, "stale/p", 1, "h")); err != nil {
+		t.Fatal(err)
 	}
-	if !mergeRequestFindingsPruned(t, st, "stale/p", 1) {
-		t.Fatal("findings_pruned flag unset on the kept merge request row")
+	if err := st.ConfirmDismissed(ctx(), "stale/p", 1, a.Fingerprint); err != nil {
+		t.Fatal(err)
 	}
-	if got := tableCount(t, st, "runs"); got != 0 {
-		t.Fatalf("run rows remain after stale-open prune: %d", got)
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "stale/p"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.PruneStaleOpenVerified(ctx(), time.Unix(100, 0), openedLookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("still-open marked closed = %d, want 0", n)
+	}
+	rows, err := st.PublishedFor(ctx(), "stale/p", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Status != StatusDismissed {
+		t.Fatalf("still-open dismissed row lost: %+v", rows)
+	}
+}
+
+func TestPruneOlderThanKeepsDismissedAndResolved(t *testing.T) {
+	st := openTemp(t)
+	pub := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	dis := finding("r", "b.go", "y", 2, model.SeverityInfo)
+	res := finding("r", "c.go", "z", 3, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(pub, "p", 1, "h")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordPublished(ctx(), published(dis, "p", 1, "h")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ConfirmDismissed(ctx(), "p", 1, dis.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordPublished(ctx(), published(res, "p", 1, "h")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ConfirmResolved(ctx(), "p", 1, res.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkClosed(ctx(), "p", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET closed_at = 1 WHERE project_path = ?`, "p"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.PruneOlderThan(ctx(), time.Unix(100, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("tombstoned = %d, want 1", n)
+	}
+	rows, err := st.PublishedFor(ctx(), "p", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[Status]int{}
+	for _, r := range rows {
+		got[r.Status]++
+	}
+	if got[StatusDismissed] != 1 || got[StatusResolved] != 1 || got[StatusPublished] != 0 {
+		t.Fatalf("after tombstone statuses = %v, want dismissed+resolved kept, published dropped", got)
+	}
+	if !mergeRequestFindingsPruned(t, st, "p", 1) {
+		t.Fatal("findings_pruned unset")
+	}
+	again, err := st.PruneOlderThan(ctx(), time.Unix(100, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again != 0 {
+		t.Fatalf("second tombstone = %d, want 0", again)
 	}
 }
 
@@ -219,7 +364,7 @@ func TestPruneStaleOpenKeepsRecentOpenAndClaimed(t *testing.T) {
 	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "claimed/p"); err != nil {
 		t.Fatal(err)
 	}
-	n, err := st.PruneStaleOpen(ctx(), time.Unix(100, 0))
+	n, err := st.PruneStaleOpenVerified(ctx(), time.Unix(100, 0), closedLookup)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,34 +413,55 @@ func TestPruneStaleOpenBoundsGrowthAcrossManyMergeRequests(t *testing.T) {
 		t.Fatalf("pre-prune findings = %d", got)
 	}
 
+	marked, err := st.PruneStaleOpenVerified(ctx(), time.Unix(100, 0), func(_ context.Context, project string, _ int) (MRState, error) {
+		if project == "stale" {
+			return MRStateClosed, nil
+		}
+		return MRStateOpened, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if marked != staleN {
+		t.Fatalf("stale marked closed = %d, want %d", marked, staleN)
+	}
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET closed_at = 1 WHERE project_path = ?`, "stale"); err != nil {
+		t.Fatal(err)
+	}
+
 	closedPruned, err := st.PruneOlderThan(ctx(), time.Unix(100, 0))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if closedPruned != closedN {
-		t.Fatalf("closed pruned = %d, want %d", closedPruned, closedN)
-	}
-	stalePruned, err := st.PruneStaleOpen(ctx(), time.Unix(100, 0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stalePruned != staleN*findingsEach {
-		t.Fatalf("stale finding rows pruned = %d, want %d", stalePruned, staleN*findingsEach)
+	if closedPruned != closedN+staleN {
+		t.Fatalf("closed+stale tombstoned = %d, want %d", closedPruned, closedN+staleN)
 	}
 
-	assertGrowthBound(t, st, staleN, liveN, findingsEach)
+	assertGrowthBound(t, st, staleN, liveN, closedN, findingsEach)
 
-	again, err := st.PruneStaleOpen(ctx(), time.Unix(100, 0))
+	again, err := st.PruneStaleOpenVerified(ctx(), time.Unix(100, 0), func(_ context.Context, project string, _ int) (MRState, error) {
+		if project == "stale" {
+			return MRStateClosed, nil
+		}
+		return MRStateOpened, nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if again != 0 {
-		t.Fatalf("second stale prune deleted %d finding rows, want 0", again)
+		t.Fatalf("second stale verify marked %d, want 0", again)
 	}
-	assertGrowthBound(t, st, staleN, liveN, findingsEach)
-	t.Logf("growth bound: merge_requests=%d published_findings=%d runs=%d (stale tombstones=%d live=%d findings_each=%d)",
+	againClosed, err := st.PruneOlderThan(ctx(), time.Unix(100, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if againClosed != 0 {
+		t.Fatalf("second age prune tombstoned %d, want 0", againClosed)
+	}
+	assertGrowthBound(t, st, staleN, liveN, closedN, findingsEach)
+	t.Logf("growth bound: merge_requests=%d published_findings=%d runs=%d (stale tombstones=%d live=%d closed tombstones=%d findings_each=%d)",
 		tableCount(t, st, "merge_requests"), tableCount(t, st, "published_findings"), tableCount(t, st, "runs"),
-		staleN, liveN, findingsEach)
+		staleN, liveN, closedN, findingsEach)
 }
 
 func seedMRFindings(t *testing.T, st *Store, project string, iid, n int) {
@@ -308,11 +474,11 @@ func seedMRFindings(t *testing.T, st *Store, project string, iid, n int) {
 	}
 }
 
-func assertGrowthBound(t *testing.T, st *Store, staleN, liveN, findingsEach int) {
+func assertGrowthBound(t *testing.T, st *Store, staleN, liveN, closedN, findingsEach int) {
 	t.Helper()
 	mrs := tableCount(t, st, "merge_requests")
-	if mrs != staleN+liveN {
-		t.Fatalf("merge_requests = %d, want %d (stale tombstones + live)", mrs, staleN+liveN)
+	if mrs != staleN+liveN+closedN {
+		t.Fatalf("merge_requests = %d, want %d (stale tombstones + live + closed tombstones)", mrs, staleN+liveN+closedN)
 	}
 	findings := tableCount(t, st, "published_findings")
 	if findings != liveN*findingsEach {
@@ -321,6 +487,14 @@ func assertGrowthBound(t *testing.T, st *Store, staleN, liveN, findingsEach int)
 	if got := tableCount(t, st, "runs"); got != 0 {
 		t.Fatalf("runs = %d, want 0", got)
 	}
+}
+
+func closedLookup(context.Context, string, int) (MRState, error) {
+	return MRStateClosed, nil
+}
+
+func openedLookup(context.Context, string, int) (MRState, error) {
+	return MRStateOpened, nil
 }
 
 func tableCount(t *testing.T, st *Store, table string) int {
