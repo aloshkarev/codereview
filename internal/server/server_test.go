@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"log/slog"
 	"path/filepath"
 	"strings"
@@ -111,6 +112,77 @@ func TestCloseMarksMergeRequestClosed(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("close did not mark the merge request closed")
+}
+
+func TestCloseTriggeredPruneDoesNotWaitJobTimeout(t *testing.T) {
+	appCfg := tempStoreConfig(t)
+	openAge := config.Duration(time.Hour)
+	appCfg.Store.Prune.MaxOpenAge = &openAge
+	st := openSameStore(t, appCfg.Store.Path)
+	for i := 1; i <= 5; i++ {
+		seedPublished(t, st, "stale/p", i)
+	}
+	seedPublished(t, st, "g/p", 8)
+	if err := st.MarkOpen(context.Background(), "stale/p", 1); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(appCfg.Store.Path)+"?mode=rw&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "stale/p"); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := &jobRecorder{}
+	t.Setenv("CREV_WEBHOOK_SECRET", testSecret)
+	const jobTimeout = 3 * time.Second
+	s, err := New(Config{
+		Addr:           "127.0.0.1:0",
+		SecretTokenEnv: "CREV_WEBHOOK_SECRET",
+		Workers:        1,
+		QueueSize:      4,
+		ShutdownGrace:  2 * time.Second,
+		JobTimeout:     jobTimeout,
+		PruneTimeout:   80 * time.Millisecond,
+		MRStateLookup: func(ctx context.Context, _ string, _ int) (store.MRState, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		},
+	}, appCfg, rec.run, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	start := time.Now()
+	resp := postWebhook(s.Handler(), testSecret, mrPayload("close", "g/p", 8, "sha-close"))
+	if resp.Code != 200 {
+		t.Fatalf("status = %d", resp.Code)
+	}
+	deadline := time.Now().Add(jobTimeout + time.Second)
+	seenFlight := false
+	for time.Now().Before(deadline) {
+		if s.HasInFlightJobs() {
+			seenFlight = true
+		}
+		if seenFlight && !s.HasInFlightJobs() {
+			elapsed := time.Since(start)
+			if elapsed > 500*time.Millisecond {
+				t.Fatalf("close-triggered prune took %v (job_timeout=%v); slow GitLab wedged the worker", elapsed, jobTimeout)
+			}
+			if !mustClosed(t, st, "g/p", 8) {
+				t.Fatal("close did not MarkClosed before prune returned")
+			}
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("close job still running after %v (seenFlight=%v inFlight=%v)", time.Since(start), seenFlight, s.HasInFlightJobs())
 }
 
 func TestMergeMarksMergeRequestClosed(t *testing.T) {

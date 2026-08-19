@@ -333,13 +333,17 @@ publish:
 # Persistence for publish idempotency (T18). The store decides post/update/skip
 # /resolve; T19 talks to GitLab. PruneExpired runs from crev serve (close/merge
 # and an hourly ticker), never from Open. Closed published rows are tombstoned
-# after max_age: finding rows with status published are dropped, dismissed and
-# resolved rows stay, and the merge_requests row is kept forever so a later
-# review cannot post a duplicate. Open merge requests older than max_open_age
-# are checked against GitLab (one GET each). Genuinely closed/merged ones are
-# MarkClosed and then follow the closed path. Still-open ones keep every
-# finding row (live state, bounded by the team). If GitLab is unreachable or
-# unauthenticated, rows are kept. In-flight claimed rows are never deleted.
+# after max_age: finding rows with status published are dropped, their
+# fingerprints are kept in tombstone_fingerprints, dismissed and resolved
+# rows stay forever (they never expire: forgetting them would re-post or
+# un-skip a human decision), and the merge_requests row is kept forever so
+# a later review cannot post a duplicate. Open merge requests older than
+# max_open_age are checked against GitLab (one GET each). Genuinely
+# closed/merged ones (HTTP 200) are MarkClosed and then follow the closed
+# path. Still-open ones keep every finding row (live state, bounded by the
+# team). If GitLab is unreachable, unauthenticated, or 404, rows are kept
+# (404 is not treated as closed: it also means lost access or a renamed
+# project). In-flight claimed rows are never deleted.
 # omitted enabled is true; explicit false skips opening the database.
 # omitted busy_timeout is 5s; explicit 0s is rejected.
 # omitted prune.max_age is 720h (30 days after MarkClosed); explicit 0s is rejected.

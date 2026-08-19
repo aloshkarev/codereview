@@ -3,6 +3,7 @@ package gitlab
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -559,7 +560,7 @@ func TestMergeRequestStateOpenedClosedMerged(t *testing.T) {
 	}
 }
 
-func TestMergeRequestState404IsClosed(t *testing.T) {
+func TestMergeRequestState404IsError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = io.WriteString(w, `{"message":"404 Merge Request Not Found"}`)
@@ -567,9 +568,13 @@ func TestMergeRequestState404IsClosed(t *testing.T) {
 	t.Cleanup(srv.Close)
 	c := newTestClient(t, srv)
 	got, err := c.MergeRequestState(context.Background(), testProject, 7)
-	fatalErr(t, "MergeRequestState 404", err)
-	if got != "closed" {
-		t.Fatalf("404 state = %q, want closed", got)
+	assertNoToken(t, err)
+	if got != "" {
+		t.Fatalf("404 state = %q, want empty (fail-safe, not closed)", got)
+	}
+	var se *StatusError
+	if !errors.As(err, &se) || se.StatusCode != http.StatusNotFound {
+		t.Fatalf("404 error = %v, want StatusError 404", err)
 	}
 }
 

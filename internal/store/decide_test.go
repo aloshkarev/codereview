@@ -547,7 +547,50 @@ func TestDecideAfterPruneRecordedFindingSkips(t *testing.T) {
 	}
 }
 
-func TestDecideNewFindingOnPruneTombstoneReconcilesRecoverOnly(t *testing.T) {
+func TestDecideTombstoneRecoverOnlySurvivesSecondClaim(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(a, "p", 1, "h1")); err != nil {
+		t.Fatal(err)
+	}
+	forceTombstone(t, st, "p", 1)
+	first, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: []model.Finding{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != 1 || first[0].Action != ActionReconcile || !first[0].RecoverOnly {
+		t.Fatalf("first claim = %v recoverOnly=%v, want reconcile recover-only", actionsOf(first), len(first) == 1 && first[0].RecoverOnly)
+	}
+	second, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h3", Findings: []model.Finding{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second) != 1 || second[0].Action != ActionReconcile || !second[0].RecoverOnly {
+		t.Fatalf("second claim over claimed row = %v recoverOnly=%v, want recover-only still set", actionsOf(second), len(second) == 1 && second[0].RecoverOnly)
+	}
+}
+
+func TestDecideClaimThenTombstoneIsCrashReconcile(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	first, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h1", Findings: []model.Finding{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != 1 || first[0].Action != ActionPost {
+		t.Fatalf("pre-prune claim = %v, want post", actionsOf(first))
+	}
+	forceTombstone(t, st, "p", 1)
+	decs, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: []model.Finding{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 1 || decs[0].Action != ActionReconcile || decs[0].RecoverOnly {
+		t.Fatalf("claim-then-tombstone = %v recoverOnly=%v, want crash reconcile (miss may post)", actionsOf(decs), len(decs) == 1 && decs[0].RecoverOnly)
+	}
+}
+
+func TestDecideNewFindingOnPruneTombstonePosts(t *testing.T) {
 	st := openTemp(t)
 	old := finding("r", "a.go", "x", 1, model.SeverityInfo)
 	if err := st.RecordPublished(ctx(), published(old, "p", 1, "h1")); err != nil {
@@ -559,8 +602,8 @@ func TestDecideNewFindingOnPruneTombstoneReconcilesRecoverOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(decs) != 1 || decs[0].Action != ActionReconcile || !decs[0].RecoverOnly {
-		t.Fatalf("new finding on tombstone = %v recoverOnly=%v, want reconcile recover-only (search, miss must not post)", actionsOf(decs), len(decs) == 1 && decs[0].RecoverOnly)
+	if len(decs) != 1 || decs[0].Action != ActionPost || decs[0].RecoverOnly {
+		t.Fatalf("new finding on tombstone = %v recoverOnly=%v, want post (never published)", actionsOf(decs), len(decs) == 1 && decs[0].RecoverOnly)
 	}
 }
 

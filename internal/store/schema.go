@@ -2,7 +2,7 @@ package store
 
 // currentSchemaVersion is the latest migration this binary can apply.
 // Opening a database whose stored version is greater is a hard error.
-const currentSchemaVersion = 2
+const currentSchemaVersion = 3
 
 // migrations[i] brings a database from version i to i+1. Never edit a
 // published slice; append a new one and bump currentSchemaVersion.
@@ -54,6 +54,17 @@ var migrations = [][]string{
 	},
 	{
 		`ALTER TABLE merge_requests ADD COLUMN findings_pruned INTEGER NOT NULL DEFAULT 0`,
+	},
+	{
+		`CREATE TABLE IF NOT EXISTS tombstone_fingerprints (
+	project_path TEXT NOT NULL,
+	mr_iid INTEGER NOT NULL,
+	fingerprint TEXT NOT NULL,
+	PRIMARY KEY (project_path, mr_iid, fingerprint),
+	FOREIGN KEY (project_path, mr_iid) REFERENCES merge_requests(project_path, mr_iid) ON DELETE CASCADE
+)`,
+		`CREATE INDEX IF NOT EXISTS idx_tombstone_fingerprints_mr ON tombstone_fingerprints(project_path, mr_iid)`,
+		`ALTER TABLE merge_requests ADD COLUMN pruned_fingerprints_recorded INTEGER NOT NULL DEFAULT 0`,
 	},
 }
 

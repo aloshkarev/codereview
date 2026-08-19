@@ -138,12 +138,22 @@ func (s *Store) PruneOlderThan(ctx context.Context, cutoff time.Time) (int, erro
 
 // tombstoneMergeRequest drops published rows (the bulk of closed-MR growth)
 // and runs, and sets findings_pruned=1, but keeps the merge_requests row
-// forever. Dismissed, resolved, and claimed rows stay: those statuses cannot
-// be recovered from GitLab after a human deleted or closed a thread.
-// pred is a WHERE fragment on merge_requests; args bind to that fragment
-// and are reused for the child-table deletes.
+// forever. Before deleting published rows it records their fingerprints so
+// a later DecideAndClaim can tell a tombstone identity (RecoverOnly, miss
+// must not post) from a never-published finding (ActionPost) and from a
+// crash claim. Dismissed, resolved, and claimed rows stay and never expire:
+// those statuses cannot be recovered from GitLab after a human deleted or
+// closed a thread, and there is no store-visible state in which they are
+// genuinely dead. pred is a WHERE fragment on merge_requests; args bind to
+// that fragment and are reused for the child-table deletes.
 func tombstoneMergeRequest(ctx context.Context, tx *sql.Tx, pred string, args ...any) (int, error) {
 	in := `(project_path, mr_iid) IN (SELECT project_path, mr_iid FROM merge_requests WHERE ` + pred + `)`
+	if _, err := tx.ExecContext(ctx, `
+INSERT OR IGNORE INTO tombstone_fingerprints (project_path, mr_iid, fingerprint)
+SELECT project_path, mr_iid, fingerprint FROM published_findings
+WHERE status = 'published' AND `+in, args...); err != nil {
+		return 0, fmt.Errorf("store: tombstone fingerprints: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `
 DELETE FROM published_findings
 WHERE status = 'published' AND `+in, args...); err != nil {
@@ -154,7 +164,7 @@ DELETE FROM runs WHERE `+in, args...); err != nil {
 		return 0, fmt.Errorf("store: tombstone runs: %w", err)
 	}
 	res, err := tx.ExecContext(ctx, `
-UPDATE merge_requests SET findings_pruned = 1 WHERE `+pred, args...)
+UPDATE merge_requests SET findings_pruned = 1, pruned_fingerprints_recorded = 1 WHERE `+pred, args...)
 	if err != nil {
 		return 0, fmt.Errorf("store: tombstone merge request: %w", err)
 	}
@@ -225,8 +235,14 @@ func (s *Store) PruneStaleOpenVerified(ctx context.Context, cutoff time.Time, lo
 	}
 	n := 0
 	for _, mr := range stale {
+		if err := ctx.Err(); err != nil {
+			return n, fmt.Errorf("store: prune stale open: %w", err)
+		}
 		state, err := lookup(ctx, mr.ProjectPath, mr.MRIID)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return n, fmt.Errorf("store: prune stale open: %w", ctxErr)
+			}
 			continue
 		}
 		switch state {
@@ -261,16 +277,51 @@ SELECT project_path, mr_iid FROM merge_requests WHERE`+staleOpenPred, cutoff.Uni
 	return out, nil
 }
 
-func (s *Store) mergeRequestFindingsPruned(ctx context.Context, q querier, project string, iid int) (bool, error) {
-	var v int
+type tombstoneState struct {
+	pruned   bool
+	fpsKnown bool
+	fps      map[string]struct{}
+}
+
+func (t tombstoneState) recoverOnly(fp string) bool {
+	if t.fpsKnown {
+		_, ok := t.fps[fp]
+		return ok
+	}
+	return t.pruned
+}
+
+func (s *Store) loadTombstoneState(ctx context.Context, q querier, project string, iid int) (tombstoneState, error) {
+	var pruned, recorded int
 	err := q.QueryRowContext(ctx, `
-SELECT findings_pruned FROM merge_requests WHERE project_path = ? AND mr_iid = ?
-`, project, iid).Scan(&v)
+SELECT findings_pruned, pruned_fingerprints_recorded FROM merge_requests WHERE project_path = ? AND mr_iid = ?
+`, project, iid).Scan(&pruned, &recorded)
 	if err == sql.ErrNoRows {
-		return false, nil
+		return tombstoneState{}, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("store: findings pruned: %w", err)
+		return tombstoneState{}, fmt.Errorf("store: tombstone state: %w", err)
 	}
-	return v != 0, nil
+	ts := tombstoneState{pruned: pruned != 0, fpsKnown: recorded != 0, fps: map[string]struct{}{}}
+	if !ts.pruned && !ts.fpsKnown {
+		return ts, nil
+	}
+	rows, err := q.QueryContext(ctx, `
+SELECT fingerprint FROM tombstone_fingerprints WHERE project_path = ? AND mr_iid = ?
+`, project, iid)
+	if err != nil {
+		return tombstoneState{}, fmt.Errorf("store: tombstone fingerprints: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var fp string
+		if err := rows.Scan(&fp); err != nil {
+			return tombstoneState{}, fmt.Errorf("store: tombstone fingerprints scan: %w", err)
+		}
+		ts.fps[fp] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return tombstoneState{}, fmt.Errorf("store: tombstone fingerprints rows: %w", err)
+	}
+	return ts, nil
 }

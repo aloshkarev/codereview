@@ -14,10 +14,11 @@ import (
 type Action string
 
 const (
-	// ActionPost: no stored row and the merge request is not a prune
-	// tombstone. T19 creates a GitLab discussion whose body contains
-	// FingerprintMarker(Finding.Fingerprint), then RecordPublished
-	// with the returned discussion and note ids.
+	// ActionPost: no stored row and the fingerprint is not a recorded
+	// tombstone identity. T19 creates a GitLab discussion whose body
+	// contains FingerprintMarker(Finding.Fingerprint), then RecordPublished
+	// with the returned discussion and note ids. A first-seen fingerprint
+	// on a tombstoned merge request still posts.
 	ActionPost Action = "post"
 
 	// ActionUpdate: stored row exists, fingerprint is still in the report, and
@@ -38,28 +39,40 @@ const (
 	ActionResolve Action = "resolve"
 
 	// ActionReconcile: stored row is claimed (or otherwise has empty GitLab
-	// ids), or Decision.RecoverOnly is set because the merge request is a
-	// prune tombstone (published rows dropped after GitLab confirmed the
-	// MR closed, plus max_age). T19 must not post blindly. Search MR
-	// discussions once per Publish for FingerprintMarker(Previous.Fingerprint,
-	// or Finding.Fingerprint when Previous is empty), then:
+	// ids), or Decision.RecoverOnly is set because this fingerprint was
+	// published before a prune tombstone (published rows dropped after
+	// GitLab confirmed the MR closed, plus max_age). T19 must not post
+	// blindly. Search MR discussions once per Publish for
+	// FingerprintMarker(Previous.Fingerprint, or Finding.Fingerprint when
+	// Previous is empty), then:
 	//
 	//   - Finding present, RecoverOnly false (crash claim): marker found →
 	//     RecordPublished, or ConfirmDismissed if the GitLab thread is
 	//     already resolved; marker missing → treat as post (claim already
 	//     held) and RecordPublished after create.
-	//   - Finding present, RecoverOnly true (tombstone): marker found → same
-	//     as crash hit; marker missing → do not post (a human may have
-	//     deleted the thread). ConfirmDismissed so the next Decide skips.
+	//   - Finding present, RecoverOnly true (tombstone identity): marker
+	//     found → same as crash hit; marker missing → do not post (a
+	//     human may have deleted the thread). ConfirmDismissed so the
+	//     next Decide skips.
 	//   - Finding is the zero value (a stored claimed row whose finding
 	//     disappeared): marker found → resolve that discussion then
 	//     ConfirmResolved; marker missing → ConfirmResolved with no HTTP.
+	//
+	// RecoverOnly is derived from persistent store state, not from whether
+	// this DecideAndClaim inserted the claimed row. A claimed row with
+	// empty GitLab ids on a tombstone identity is still RecoverOnly after
+	// a crash, a restart, or a second DecideAndClaim. Miss→post stays
+	// only for a crash-shaped claim whose fingerprint was never recorded
+	// as published (including a pre-prune ActionPost claim that prune
+	// later tombstoned around).
 	//
 	// Tombstone reconcile applies only to fingerprints in the current
 	// report. After prune there are no stored published rows, so
 	// disappeared findings are not resolved from GitLab. Crash reconcile
 	// of a claimed row still searches and resolves. Dismissed and resolved
-	// rows survive prune and never take this path.
+	// rows survive prune and never take this path. A fingerprint that was
+	// never published on this merge request is ActionPost even when
+	// findings_pruned=1.
 	//
 	// This is the only action that recovers a comment posted then
 	// unconfirmed when the store has no ids. A dedicated action would be
@@ -83,9 +96,13 @@ type DecideInput struct {
 // fingerprint is absent (resolve, or reconcile of a claimed row whose finding
 // disappeared). Previous is the stored row for update, skip, resolve, and
 // reconcile.
-// RecoverOnly is true when Action is reconcile because the merge request is
-// a prune tombstone, not a crash claim. T19 must not treat a missing marker
-// as post: that is how a human-deleted discussion would be duplicated.
+// RecoverOnly is true when Action is reconcile because this fingerprint is
+// a prune-tombstone identity (it was published, then the published row was
+// dropped), not a crash claim. The bit is re-read from tombstone_fingerprints
+// (or a legacy findings_pruned row whose fingerprint list was never recorded)
+// on every Decide / DecideAndClaim, including a claimed-row retry after a
+// crash. T19 must not treat a missing marker as post: that is how a
+// human-deleted discussion would be duplicated.
 type Decision struct {
 	Action      Action
 	Finding     model.Finding
@@ -108,8 +125,11 @@ func (s *Store) Decide(ctx context.Context, in DecideInput) ([]Decision, error) 
 }
 
 // DecideAndClaim plans actions and, in one BEGIN IMMEDIATE transaction, inserts
-// status=claimed for every post. Call this before any GitLab HTTP. Confirm
-// after GitLab with RecordPublished or ConfirmResolved.
+// status=claimed for every post and for every tombstone reconcile with empty
+// Previous. Call this before any GitLab HTTP. Confirm after GitLab with
+// RecordPublished or ConfirmResolved. A second call (or a call after a crash
+// that claimed but never confirmed) re-derives RecoverOnly from persisted
+// tombstone fingerprints; it must not turn a tombstone recovery into a post.
 func (s *Store) DecideAndClaim(ctx context.Context, in DecideInput) ([]Decision, error) {
 	return s.decide(ctx, in, true)
 }
@@ -125,11 +145,11 @@ func (s *Store) decide(ctx context.Context, in DecideInput, claim bool) ([]Decis
 		if err != nil {
 			return nil, err
 		}
-		pruned, err := s.mergeRequestFindingsPruned(ctx, s.db, in.ProjectPath, in.MRIID)
+		ts, err := s.loadTombstoneState(ctx, s.db, in.ProjectPath, in.MRIID)
 		if err != nil {
 			return nil, err
 		}
-		return planDecisions(in, stored, pruned), nil
+		return planDecisions(in, stored, ts), nil
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -141,7 +161,7 @@ func (s *Store) decide(ctx context.Context, in DecideInput, claim bool) ([]Decis
 	if err := s.ensureMR(ctx, tx, in.ProjectPath, in.MRIID, now); err != nil {
 		return nil, err
 	}
-	pruned, err := s.mergeRequestFindingsPruned(ctx, tx, in.ProjectPath, in.MRIID)
+	ts, err := s.loadTombstoneState(ctx, tx, in.ProjectPath, in.MRIID)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +173,7 @@ ORDER BY fingerprint
 	if err != nil {
 		return nil, fmt.Errorf("store: decide load: %w", err)
 	}
-	decs := planDecisions(in, stored, pruned)
+	decs := planDecisions(in, stored, ts)
 	for i, d := range decs {
 		if !claimNeeded(d) {
 			continue
@@ -195,7 +215,7 @@ func claimNeeded(d Decision) bool {
 	return d.Action == ActionReconcile && d.Previous.Fingerprint == ""
 }
 
-func planDecisions(in DecideInput, stored []PublishedFinding, findingsPruned bool) []Decision {
+func planDecisions(in DecideInput, stored []PublishedFinding, ts tombstoneState) []Decision {
 	prev := make(map[string]PublishedFinding, len(stored))
 	for _, p := range stored {
 		prev[p.Fingerprint] = p
@@ -209,14 +229,18 @@ func planDecisions(in DecideInput, stored []PublishedFinding, findingsPruned boo
 		seen[f.Fingerprint] = struct{}{}
 		p, ok := prev[f.Fingerprint]
 		if !ok {
-			if findingsPruned {
+			if ts.recoverOnly(f.Fingerprint) {
 				out = append(out, Decision{Action: ActionReconcile, Finding: f, RecoverOnly: true})
 				continue
 			}
 			out = append(out, Decision{Action: ActionPost, Finding: f})
 			continue
 		}
-		out = append(out, Decision{Action: actionForExisting(f, p), Finding: f, Previous: p})
+		d := Decision{Action: actionForExisting(f, p), Finding: f, Previous: p}
+		if d.Action == ActionReconcile && p.DiscussionID == "" && p.NoteID == 0 {
+			d.RecoverOnly = ts.recoverOnly(f.Fingerprint)
+		}
+		out = append(out, d)
 	}
 	var absent []PublishedFinding
 	for fp, p := range prev {

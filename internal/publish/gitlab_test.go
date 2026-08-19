@@ -1388,6 +1388,9 @@ func TestPublishAfterStaleOpenPruneDoesNotDuplicateDiscussion(t *testing.T) {
 	}
 
 	getsBefore := cap.count(http.MethodGet, "/discussions")
+	if getsBefore != 0 {
+		t.Fatalf("first still-open publish GET /discussions = %d, want 0", getsBefore)
+	}
 	if _, err := p.Publish(context.Background(), rep); err != nil {
 		t.Fatalf("second publish after prune: %v", err)
 	}
@@ -1395,8 +1398,8 @@ func TestPublishAfterStaleOpenPruneDoesNotDuplicateDiscussion(t *testing.T) {
 	if after != before {
 		t.Fatalf("discussion POSTs after prune+republish = %d, want %d (no duplicate); methods=%v", after, before, cap.methods())
 	}
-	if cap.count(http.MethodGet, "/discussions") != getsBefore {
-		t.Fatalf("still-open republish must skip without listing discussions: %v", cap.methods())
+	if cap.count(http.MethodGet, "/discussions") != 0 {
+		t.Fatalf("still-open republish GET /discussions = %d, want 0; %v", cap.count(http.MethodGet, "/discussions"), cap.methods())
 	}
 	t.Logf("discussion POSTs before prune=%d after prune+republish=%d GET /discussions=%d HTTP=%v",
 		before, after, cap.count(http.MethodGet, "/discussions"), cap.methods())
@@ -1461,6 +1464,126 @@ func TestPublishDeletedDiscussionDoesNotGetSecondComment(t *testing.T) {
 	}
 	if cap.count(http.MethodGet, "/discussions") != 1 {
 		t.Fatalf("tombstone republish GET /discussions = %d, want 1; %v", cap.count(http.MethodGet, "/discussions"), cap.methods())
+	}
+}
+
+func TestPublishDeletedDiscussionDoesNotRepostAfterClaimCrash(t *testing.T) {
+	cap := &captured{}
+	path := filepath.Join(t.TempDir(), "state.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		mu          sync.Mutex
+		discussions []map[string]any
+	)
+	h := muxOK(cap, liveDiscussionHandler(t, &mu, &discussions, nil))
+	p := newPublisher(t, h, st, onPublish(t))
+	f := namedFinding("fp-deleted-crash", 12)
+	rep := baseReport(f)
+	if _, err := p.Publish(context.Background(), rep); err != nil {
+		t.Fatal(err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 1 {
+		t.Fatalf("first POST = %d", cap.count(http.MethodPost, "/discussions"))
+	}
+	mu.Lock()
+	discussions = nil
+	mu.Unlock()
+	tombstoneClosedAged(t, st, path, rep.ProjectPath, rep.MRIID)
+	in := store.DecideInput{
+		ProjectPath: rep.ProjectPath,
+		MRIID:       rep.MRIID,
+		HeadSHA:     rep.Refs.HeadSHA,
+		Findings:    []model.Finding{f},
+	}
+	decs, err := st.DecideAndClaim(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 1 || decs[0].Action != store.ActionReconcile || !decs[0].RecoverOnly {
+		t.Fatalf("claim after tombstone = %v recoverOnly=%v, want reconcile recover-only", decs[0].Action, len(decs) == 1 && decs[0].RecoverOnly)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("reopen after crash: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	p2 := newPublisher(t, h, st2, onPublish(t))
+	if _, err := p2.Publish(context.Background(), rep); err != nil {
+		t.Fatal(err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 1 {
+		t.Fatalf("crash between claim and confirm re-posted deleted discussion: POSTs=%d methods=%v", cap.count(http.MethodPost, "/discussions"), cap.methods())
+	}
+}
+
+func TestPublishDeletedDiscussionDoesNotRepostAfterRepeatedClaim(t *testing.T) {
+	cap := &captured{}
+	path := filepath.Join(t.TempDir(), "state.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	var (
+		mu          sync.Mutex
+		discussions []map[string]any
+	)
+	h := muxOK(cap, liveDiscussionHandler(t, &mu, &discussions, nil))
+	p := newPublisher(t, h, st, onPublish(t))
+	f := namedFinding("fp-deleted-retry", 12)
+	rep := baseReport(f)
+	if _, err := p.Publish(context.Background(), rep); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	discussions = nil
+	mu.Unlock()
+	tombstoneClosedAged(t, st, path, rep.ProjectPath, rep.MRIID)
+	in := store.DecideInput{
+		ProjectPath: rep.ProjectPath,
+		MRIID:       rep.MRIID,
+		HeadSHA:     rep.Refs.HeadSHA,
+		Findings:    []model.Finding{f},
+	}
+	if _, err := st.DecideAndClaim(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Publish(context.Background(), rep); err != nil {
+		t.Fatal(err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 1 {
+		t.Fatalf("repeated DecideAndClaim re-posted deleted discussion: POSTs=%d methods=%v", cap.count(http.MethodPost, "/discussions"), cap.methods())
+	}
+}
+
+func TestPublishNewFindingOnTombstonePostedOnce(t *testing.T) {
+	cap, st, path, p := publishWithLiveDiscussions(t)
+	old := namedFinding("fp-old-tombstone", 12)
+	if _, err := p.Publish(context.Background(), baseReport(old)); err != nil {
+		t.Fatal(err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 1 {
+		t.Fatalf("old finding POSTs = %d, want 1", cap.count(http.MethodPost, "/discussions"))
+	}
+	tombstoneClosedAged(t, st, path, "group/proj", 7)
+	fresh := namedFinding("fp-new-tombstone", 20)
+	if _, err := p.Publish(context.Background(), baseReport(fresh)); err != nil {
+		t.Fatal(err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 2 {
+		t.Fatalf("new finding on tombstone POSTs = %d, want 2 (exactly one new discussion); %v", cap.count(http.MethodPost, "/discussions"), cap.methods())
+	}
+	if _, err := p.Publish(context.Background(), baseReport(fresh)); err != nil {
+		t.Fatal(err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 2 {
+		t.Fatalf("second publish duplicated new tombstone finding: POSTs=%d %v", cap.count(http.MethodPost, "/discussions"), cap.methods())
 	}
 }
 

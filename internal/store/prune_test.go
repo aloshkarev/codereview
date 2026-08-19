@@ -203,6 +203,69 @@ func TestPruneStaleOpenWithoutLookupKeepsFindings(t *testing.T) {
 	}
 }
 
+func TestPruneStaleOpenLookup404KeepsFindings(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(a, "stale/p", 1, "h")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "stale/p"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.PruneStaleOpenVerified(ctx(), time.Unix(100, 0), func(context.Context, string, int) (MRState, error) {
+		return "", fmt.Errorf("gitlab 404 not found")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("404 lookup marked closed %d, want 0 (fail-safe)", n)
+	}
+	rows, err := st.PublishedFor(ctx(), "stale/p", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("404 lookup dropped finding rows: %d", len(rows))
+	}
+	closed, err := st.Closed(ctx(), "stale/p", 1)
+	if err != nil || closed {
+		t.Fatalf("404 must not start the closed max_age clock: closed=%v err=%v", closed, err)
+	}
+}
+
+func TestPruneStaleOpenStopsWhenContextDone(t *testing.T) {
+	st := openTemp(t)
+	for i := 1; i <= 5; i++ {
+		a := finding("r", "a.go", fmt.Sprintf("x%d", i), i, model.SeverityInfo)
+		if err := st.RecordPublished(ctx(), published(a, "stale/p", i, "h")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "stale/p"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(ctx())
+	defer cancel()
+	calls := 0
+	n, err := st.PruneStaleOpenVerified(ctx, time.Unix(100, 0), func(context.Context, string, int) (MRState, error) {
+		calls++
+		if calls == 1 {
+			cancel()
+		}
+		return "", fmt.Errorf("slow gitlab")
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v n=%d calls=%d, want context.Canceled", err, n, calls)
+	}
+	if calls != 1 {
+		t.Fatalf("lookup calls=%d, want 1 (stop when ctx is done)", calls)
+	}
+	if n != 0 {
+		t.Fatalf("marked closed=%d, want 0", n)
+	}
+}
+
 func TestPruneStaleOpenLookupErrorKeepsFindings(t *testing.T) {
 	st := openTemp(t)
 	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
@@ -459,8 +522,8 @@ func TestPruneStaleOpenBoundsGrowthAcrossManyMergeRequests(t *testing.T) {
 		t.Fatalf("second age prune tombstoned %d, want 0", againClosed)
 	}
 	assertGrowthBound(t, st, staleN, liveN, closedN, findingsEach)
-	t.Logf("growth bound: merge_requests=%d published_findings=%d runs=%d (stale tombstones=%d live=%d closed tombstones=%d findings_each=%d)",
-		tableCount(t, st, "merge_requests"), tableCount(t, st, "published_findings"), tableCount(t, st, "runs"),
+	t.Logf("growth bound: merge_requests=%d published_findings=%d tombstone_fingerprints=%d runs=%d (stale tombstones=%d live=%d closed tombstones=%d findings_each=%d; dismissed/resolved/claimed on tombstones would remain if present)",
+		tableCount(t, st, "merge_requests"), tableCount(t, st, "published_findings"), tableCount(t, st, "tombstone_fingerprints"), tableCount(t, st, "runs"),
 		staleN, liveN, closedN, findingsEach)
 }
 
@@ -482,7 +545,11 @@ func assertGrowthBound(t *testing.T, st *Store, staleN, liveN, closedN, findings
 	}
 	findings := tableCount(t, st, "published_findings")
 	if findings != liveN*findingsEach {
-		t.Fatalf("published_findings = %d, want %d (live MRs only)", findings, liveN*findingsEach)
+		t.Fatalf("published_findings = %d, want %d (live published rows; this fixture has no dismissed/resolved/claimed leftovers)", findings, liveN*findingsEach)
+	}
+	wantFPs := (staleN + closedN) * findingsEach
+	if got := tableCount(t, st, "tombstone_fingerprints"); got != wantFPs {
+		t.Fatalf("tombstone_fingerprints = %d, want %d (published identities kept after tombstone)", got, wantFPs)
 	}
 	if got := tableCount(t, st, "runs"); got != 0 {
 		t.Fatalf("runs = %d, want 0", got)

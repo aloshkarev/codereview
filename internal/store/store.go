@@ -17,9 +17,12 @@
 // ActionReconcile recovers GitLab ids after a crash (claimed row, empty
 // ids) or after a closed-MR tombstone dropped published rows. T19 searches
 // discussions for FingerprintMarker before posting or resolving. A tombstone
-// miss must not post: the thread may have been deleted by a human.
-// Omitting the marker, ignoring reconcile, calling Decide on a live run, or
-// recording empty ids silently loses the no-duplicate guarantee.
+// miss must not post: the thread may have been deleted by a human. That
+// distinction lives in tombstone_fingerprints (and, for pre-v3 databases,
+// findings_pruned without a recorded list). It survives claim, crash,
+// restart, and a second DecideAndClaim. Omitting the marker, ignoring
+// reconcile, calling Decide on a live run, or recording empty ids silently
+// loses the no-duplicate guarantee.
 package store
 
 import (
@@ -230,7 +233,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 // requiredTables must exist once schema_version matches this binary. Synthetic
 // wreckage (version current, table dropped) is refused at Open; a real crash
 // mid-Migrate cannot produce that state because the transaction is atomic.
-var requiredTables = []string{"schema_version", "merge_requests", "published_findings", "runs"}
+var requiredTables = []string{"schema_version", "merge_requests", "published_findings", "runs", "tombstone_fingerprints"}
 
 func (s *Store) verifyRequiredTables(ctx context.Context) error {
 	for _, table := range requiredTables {

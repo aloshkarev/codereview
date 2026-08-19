@@ -28,6 +28,10 @@ type Config struct {
 	// Zero means one hour. Tests set a short interval so age-based
 	// deletion is observable without waiting for the production ticker.
 	PruneInterval time.Duration
+	// PruneTimeout caps GitLab-verified prune (hourly ticker and
+	// close-triggered prune). Zero means 30 seconds. A slow GitLab
+	// must not wedge a close worker until job_timeout.
+	PruneTimeout time.Duration
 	// MRStateLookup asks GitLab whether a stale-open merge request is
 	// still open. Nil fails safe: finding rows are kept.
 	MRStateLookup store.MRStateLookup
@@ -151,6 +155,13 @@ func validateRuntime(cfg Config) error {
 
 func (s *Server) Handler() http.Handler {
 	return s.handler
+}
+
+func (s *Server) pruneBudget() time.Duration {
+	if s.cfg.PruneTimeout > 0 {
+		return s.cfg.PruneTimeout
+	}
+	return 30 * time.Second
 }
 
 func (s *Server) Run(ctx context.Context) error {
@@ -303,7 +314,7 @@ func (s *Server) pruneLoop() {
 		case <-s.pruneStop:
 			return
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), s.pruneBudget())
 			_, err := s.store.PruneExpiredVerified(ctx, s.cfg.MRStateLookup)
 			cancel()
 			if err != nil {

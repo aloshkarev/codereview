@@ -76,19 +76,16 @@ func (c *Client) FetchMergeRequest(ctx context.Context, project string, iid int)
 }
 
 // MergeRequestState returns GitLab's state for one merge request
-// (opened, closed, merged, locked). 404 is reported as "closed": the
-// merge request is gone, so there are no discussions to keep memory
-// for. Any other error, including 401/403, is returned so the caller
-// can fail-safe and keep store rows.
+// (opened, closed, merged, locked). A 404 is an error, not "closed":
+// the same status is returned when the merge request was deleted, when
+// the token lost access, and when the project was renamed or transferred.
+// Callers must fail-safe and keep store rows. Closed or merged is taken
+// only from a 200 body. Any other error, including 401/403, is returned
+// for the same fail-safe.
 func (c *Client) MergeRequestState(ctx context.Context, project string, iid int) (string, error) {
 	mr, _, err := c.raw.MergeRequests.GetMergeRequest(project, int64(iid), nil, gogitlab.WithContext(ctx))
 	if err != nil {
-		wrapped := annotate("get merge request state", err, c.token)
-		var se *StatusError
-		if errors.As(wrapped, &se) && se.StatusCode == http.StatusNotFound {
-			return "closed", nil
-		}
-		return "", wrapped
+		return "", annotate("get merge request state", err, c.token)
 	}
 	if mr == nil || strings.TrimSpace(mr.State) == "" {
 		return "", fmt.Errorf("get merge request state: empty response")

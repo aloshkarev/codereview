@@ -396,6 +396,16 @@ Backlog fix 2: complete (see .superpowers/sdd/backlog-fix-2-report.md)
   Reconcile lists discussions once per Publish. Growth: 53 MR / 20 findings
   / 0 runs. Twelve-push still 4 POSTs / 33 HTTP. GitLab 401 fail-safe.
 
+Backlog fix 3: complete (see .superpowers/sdd/backlog-fix-3-report.md)
+  Tombstone identity persisted in tombstone_fingerprints (schema v3).
+  RecoverOnly survives claim, crash, restart, and a second DecideAndClaim;
+  a deleted discussion is not posted twice. A genuinely new finding on a
+  tombstone posts once. 404 is fail-safe (not closed). Close-prune capped
+  at 30s; stale loop stops on ctx.Err(). Dismissed/resolved never expire;
+  growth is live published rows plus leftover human-decision rows plus
+  fingerprint triples (53 MR / 20 findings / 192 fps / 0 runs). Twelve-push
+  still 4 POSTs / 33 HTTP. v2 databases migrate and open.
+
 
 
 
