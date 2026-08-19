@@ -342,12 +342,36 @@ type PackConfig struct {
 	MinConfidence *float64 `yaml:"min_confidence"`
 }
 
+// Publish is the T19 overlay. Pointers preserve omitted vs explicit zero
+// (Task 10): omitted inline/summary/commit_status are on; explicit false is
+// an operator choice. DryRun stays off unless set.
 type Publish struct {
-	Inline       bool      `yaml:"inline"`
-	Summary      bool      `yaml:"summary"`
-	CommitStatus bool      `yaml:"commit_status"`
+	Inline       *bool     `yaml:"inline"`
+	Summary      *bool     `yaml:"summary"`
+	CommitStatus *bool     `yaml:"commit_status"`
 	DryRun       bool      `yaml:"dry_run"`
 	Artifacts    Artifacts `yaml:"artifacts"`
+}
+
+func (p Publish) InlineEnabled() bool {
+	if p.Inline == nil {
+		return true
+	}
+	return *p.Inline
+}
+
+func (p Publish) SummaryEnabled() bool {
+	if p.Summary == nil {
+		return true
+	}
+	return *p.Summary
+}
+
+func (p Publish) CommitStatusEnabled() bool {
+	if p.CommitStatus == nil {
+		return true
+	}
+	return *p.CommitStatus
 }
 
 type Artifacts struct {

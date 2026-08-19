@@ -42,6 +42,7 @@ func New(cfg config.GitLab, token string) (*Client, error) {
 	raw, err := gogitlab.NewClient(token,
 		gogitlab.WithBaseURL(cfg.URL),
 		gogitlab.WithHTTPClient(httpClient),
+		gogitlab.WithCustomRetryMax(0),
 	)
 	if err != nil {
 		return nil, wrapGitLabError("new gitlab client", err, token)

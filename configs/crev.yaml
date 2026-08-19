@@ -303,6 +303,8 @@ review:
   #     severity_cap: critical
   #     min_confidence: 0.75
 
+# GitLab publish (T19). Omitted inline/summary/commit_status are on;
+# explicit false is honoured. dry_run stays off unless set (CREV_DRY_RUN).
 publish:
   inline: true
   summary: true
