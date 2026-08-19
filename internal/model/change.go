@@ -22,49 +22,49 @@ const (
 // Line is one diff line. OldLine and NewLine are 1-based; zero means the line
 // does not exist on that side.
 type Line struct {
-	Kind    LineKind
-	OldLine int
-	NewLine int
-	Text    string
+	Kind    LineKind `json:"kind"`
+	OldLine int      `json:"old_line,omitempty"`
+	NewLine int      `json:"new_line,omitempty"`
+	Text    string   `json:"text"`
 }
 
 type Hunk struct {
-	Header   string
-	OldStart int
-	OldCount int
-	NewStart int
-	NewCount int
-	Lines    []Line
+	Header   string `json:"header,omitempty"`
+	OldStart int    `json:"old_start"`
+	OldCount int    `json:"old_count"`
+	NewStart int    `json:"new_start"`
+	NewCount int    `json:"new_count"`
+	Lines    []Line `json:"lines,omitempty"`
 }
 
 type FileChange struct {
-	OldPath   string
-	NewPath   string
-	Kind      ChangeKind
-	Language  Language
-	Binary    bool
-	Generated bool
-	Vendored  bool
-	Hunks     []Hunk
+	OldPath   string     `json:"old_path"`
+	NewPath   string     `json:"new_path"`
+	Kind      ChangeKind `json:"kind"`
+	Language  Language   `json:"language,omitempty"`
+	Binary    bool       `json:"binary,omitempty"`
+	Generated bool       `json:"generated,omitempty"`
+	Vendored  bool       `json:"vendored,omitempty"`
+	Hunks     []Hunk     `json:"hunks,omitempty"`
 }
 
 type DiffRefs struct {
-	BaseSHA  string
-	StartSHA string
-	HeadSHA  string
+	BaseSHA  string `json:"base_sha"`
+	StartSHA string `json:"start_sha"`
+	HeadSHA  string `json:"head_sha"`
 }
 
 type ChangeSet struct {
-	Source       string
-	RepoRoot     string
-	ProjectPath  string
-	MRIID        int
-	Title        string
-	Description  string
-	SourceBranch string
-	TargetBranch string
-	Refs         DiffRefs
-	Files        []FileChange
+	Source       string       `json:"source,omitempty"`
+	RepoRoot     string       `json:"repo_root,omitempty"`
+	ProjectPath  string       `json:"project_path,omitempty"`
+	MRIID        int          `json:"mr_iid,omitempty"`
+	Title        string       `json:"title,omitempty"`
+	Description  string       `json:"description,omitempty"`
+	SourceBranch string       `json:"source_branch,omitempty"`
+	TargetBranch string       `json:"target_branch,omitempty"`
+	Refs         DiffRefs     `json:"refs"`
+	Files        []FileChange `json:"files,omitempty"`
 }
 
 func (f *FileChange) AddedNewLines() []int {

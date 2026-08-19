@@ -19,30 +19,30 @@ type EvidenceSpan struct {
 }
 
 type Finding struct {
-	RuleID      string
-	Category    string
-	Title       string
-	Description string
-	Severity    Severity
-	Confidence  float64
-	Origin      Origin
-	Tool        string
-	Path        string
-	Line        int
-	EndLine     int
-	OldLine     int
-	Evidence    []EvidenceSpan
-	Suggestion  string
-	CWE         string
-	Fingerprint string
-	Verified    bool
-	VerifyNotes []string
+	RuleID      string         `json:"rule_id"`
+	Category    string         `json:"category,omitempty"`
+	Title       string         `json:"title"`
+	Description string         `json:"description,omitempty"`
+	Severity    Severity       `json:"severity"`
+	Confidence  float64        `json:"confidence"`
+	Origin      Origin         `json:"origin,omitempty"`
+	Tool        string         `json:"tool,omitempty"`
+	Path        string         `json:"path"`
+	Line        int            `json:"line"`
+	EndLine     int            `json:"end_line,omitempty"`
+	OldLine     int            `json:"old_line,omitempty"`
+	Evidence    []EvidenceSpan `json:"evidence,omitempty"`
+	Suggestion  string         `json:"suggestion,omitempty"`
+	CWE         string         `json:"cwe,omitempty"`
+	Fingerprint string         `json:"fingerprint"`
+	Verified    bool           `json:"verified"`
+	VerifyNotes []string       `json:"verify_notes,omitempty"`
 	// ContextFreshness is the label of the context pack handed to the
 	// producing review pass. Empty for analyzer findings. T15 must not
 	// raise confidence when this is not "fresh".
-	ContextFreshness string
+	ContextFreshness string `json:"context_freshness,omitempty"`
 	// InlineEligible is set by aggregation: true only when the primary
 	// line is an added line in the merge request diff. Out-of-diff
 	// findings stay on the report so T19 can put them in the summary.
-	InlineEligible bool
+	InlineEligible bool `json:"inline_eligible"`
 }

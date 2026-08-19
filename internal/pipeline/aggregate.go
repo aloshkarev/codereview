@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"gitlab.local/tools/codereview/internal/config"
 	revctx "gitlab.local/tools/codereview/internal/context"
@@ -124,6 +125,7 @@ func (a *Aggregate) Run(ctx context.Context, st *State) error {
 		CappedByFile:       cappedByFile,
 		Capped:             capped,
 		Notes:              notes,
+		GeneratedAt:        time.Now().UTC(),
 	}
 	rep.GateFailed = rep.FailsCommitStatus(a.review.FailOn, a.review.Aggregate.FailWhenDegraded())
 
@@ -362,10 +364,12 @@ func retainedStats(st *State, kept []model.Finding) report.Stats {
 		}
 	}
 	stats := report.Stats{
-		TotalFindings: len(kept),
-		BySeverity:    bySev,
-		ByOrigin:      byOrigin,
-		FilesReviewed: len(files),
+		TotalFindings:    len(kept),
+		BySeverity:       bySev,
+		ByOrigin:         byOrigin,
+		FilesReviewed:    len(files),
+		AnalyzersRun:     append([]string(nil), st.Stats.AnalyzersRun...),
+		AnalyzersSkipped: append([]string(nil), st.Stats.AnalyzersSkipped...),
 	}
 	if st.ReviewRun != nil {
 		stats.PromptTokens += st.ReviewRun.Usage.PromptTokens
