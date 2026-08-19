@@ -1,0 +1,74 @@
+# Drop-in GitLab CI job for crev.
+#
+# Include from a project's .gitlab-ci.yml:
+#
+#   include:
+#     - project: group/codereview
+#       file: /deploy/gitlab-ci-template.yml
+#
+# Or copy this file and set CREV_IMAGE to an image built from deploy/Dockerfile.
+#
+# The job fails the pipeline when crev exits 1. That is intentional and
+# explicit: allow_failure is false. Exit 1 means the severity gate fired
+# (review.fail_on, default critical) or the run was degraded/incomplete.
+# A tenth of the diff with no findings is not a clean review; making this
+# job optional would hide that. Override allow_failure: true on the job
+# in the including project if you want a non-blocking check.
+#
+# GitLab Docker executor: the crev image ENTRYPOINT is /usr/local/bin/crev.
+# The empty entrypoint below is required so `script` runs in a shell.
+# Without it the runner would invoke `crev <shell-snippet>`.
+#
+# Artifact paths match config.Default() / configs/crev.yaml:
+#   publish.artifacts.dir: "."
+#   publish.artifacts.markdown: crev-report.md
+#   publish.artifacts.codequality: gl-code-quality-report.json
+#   publish.artifacts.sast: gl-crev-sast-report.json
+#
+# reports.sast is NOT rendered in the merge-request widget below GitLab
+# Ultimate. It is still produced and downloadable. reports.codequality is
+# rendered on Free and Premium. This instance is EE Premium, so inline
+# discussions plus the commit status named `crev` are the real UX; the
+# SAST widget is not.
+#
+# Environment the binary actually reads (internal/config/env.go and
+# named *_env fields). Names the plan listed plus the rest:
+#   CREV_GITLAB_TOKEN          — value of gitlab.token_env (default). Required for --mr.
+#   CREV_LLM_API_KEY           — value of llm.api_key_env (default). Optional if the
+#                                endpoint does not require a key.
+#   CREV_LLM_BASE_URL          — overrides llm.base_url
+#   CREV_GITLAB_URL            — overrides gitlab.url
+#   CREV_REVIEW_MIN_CONFIDENCE — overrides review.min_confidence
+#   CREV_DRY_RUN               — overrides publish.dry_run (true/false). Dry-run still
+#                                GETs the merge request; it writes no store, artifacts,
+#                                or publish HTTP.
+#   CREV_STORE_PATH            — overrides store.path
+#   CI_PROJECT_PATH            — used if --project and gitlab.project are empty
+# CREV_WEBHOOK_SECRET is for `crev serve`, not this CI job.
+
+variables:
+  CREV_IMAGE: crev:dev
+  # Full history so the checkout exists for analyzers and the tree-sitter
+  # index. The merge-request diff itself is fetched from the GitLab API
+  # (--mr), not from local git.
+  GIT_DEPTH: "0"
+
+crev_review:
+  stage: test
+  image:
+    name: $CREV_IMAGE
+    entrypoint: [""]
+  allow_failure: false
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  script:
+    - crev review --project "$CI_PROJECT_PATH" --mr "$CI_MERGE_REQUEST_IID"
+  artifacts:
+    when: always
+    paths:
+      - crev-report.md
+      - gl-code-quality-report.json
+      - gl-crev-sast-report.json
+    reports:
+      codequality: gl-code-quality-report.json
+      sast: gl-crev-sast-report.json

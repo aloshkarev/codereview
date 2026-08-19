@@ -1,0 +1,9 @@
+.git
+bin
+.crev
+*.db
+.superpowers
+*.md
+!README.md
+crev-report.md
+gl-*-report.json

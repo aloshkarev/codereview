@@ -1,0 +1,30 @@
+# Local webhook listener. Build the image first (`make image`) or let
+# Compose build it. Secrets stay in the environment, never in YAML.
+#
+# Single-project case: set gitlab.project in the mounted config to the
+# GitLab path_with_namespace and start the container with that repository
+# as the working directory (the volume below). No server.projects entry
+# is required; the webhook project then resolves to ".".
+#
+# Multi-project: add server.projects in the config mapping each GitLab
+# path to a checkout, and mount those directories.
+
+services:
+  crev:
+    image: crev:dev
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      CREV_GITLAB_TOKEN: ${CREV_GITLAB_TOKEN}
+      CREV_LLM_API_KEY: ${CREV_LLM_API_KEY:-}
+      CREV_LLM_BASE_URL: ${CREV_LLM_BASE_URL:-}
+      CREV_GITLAB_URL: ${CREV_GITLAB_URL:-}
+      CREV_WEBHOOK_SECRET: ${CREV_WEBHOOK_SECRET}
+      CREV_STORE_PATH: ${CREV_STORE_PATH:-/work/.crev/state.db}
+    volumes:
+      - ${CREV_CHECKOUT:-..}:/work
+    working_dir: /work
+    command: ["serve"]
