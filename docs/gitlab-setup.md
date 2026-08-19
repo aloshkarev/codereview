@@ -4,7 +4,9 @@
 
 Create a project or group access token (or a bot user PAT) with scope
 **`api`**. Discussions, notes, and commit statuses all use the GitLab REST
-API. `read_api` is not enough.
+API. `read_api` is not enough. The token’s identity also needs permission
+to create merge-request notes and commit statuses (typically **Developer**;
+a Reporter identity with `api` still cannot post those).
 
 Set the value in the environment named by `gitlab.token_env` (default
 `CREV_GITLAB_TOKEN`). The YAML file stores only that name.
@@ -19,8 +21,14 @@ See `deploy/gitlab-ci-template.yml`. The job runs only on
 `merge_request_event`, sets `GIT_DEPTH: 0`, and calls
 
 ```bash
-crev review --project "$CI_PROJECT_PATH" --mr "$CI_MERGE_REQUEST_IID"
+crev review --config /work/configs/crev.yaml --project "$CI_PROJECT_PATH" --mr "$CI_MERGE_REQUEST_IID"
 ```
+
+The including project’s working directory does not contain `configs/crev.yaml`.
+The template therefore points `--config` at the file baked into the image
+and sets `CREV_GITLAB_URL: $CI_SERVER_URL`. An including project that sets
+only `CREV_GITLAB_TOKEN` and `CREV_LLM_BASE_URL` (and optionally
+`CREV_LLM_API_KEY`) gets a working review job.
 
 `--project` is redundant with `CI_PROJECT_PATH` (the binary already reads
 that env when the flag and `gitlab.project` are empty) but makes the job
@@ -73,18 +81,18 @@ match. `crev doctor` with a token prints `gitlab.api version … (revision)`.
 If GitLab rejects the report (pipeline warning, invalid security report):
 
 1. Diff the artifact against the schema GitLab expected for that version.
-2. Change `publish.artifacts.sast_schema_version` and re-run.
+2. Change `publish.artifacts.sast_schema_version` and re-run (`crev review`
+   and `crev report FILE --format sast` both read this field).
 3. Empty `RuleID` and a non-X.Y.Z version are already rejected by crev
    before upload.
 
-`crev report FILE --format sast` currently hardcodes schema `15.2.1` and
-does not read this config field. Prefer the artifacts written by
-`crev review`, which use the configured version.
-
-Ingest still uses `GET .../merge_requests/:iid/changes` (not paginated
-`ListMergeRequestDiffs`, which was deferred). Overflow retries once with
-`access_raw_diffs=true` and then hard-errors: a partial diff is not
-reviewed.
+Ingest uses paginated `GET .../merge_requests/:iid/diffs` (GitLab 15.7+
+replacement for the deprecated `/changes` endpoint, which is not paginated
+and is removed in REST API v5). A file with `collapsed: true` or
+`too_large: true` is a truncated diff: ingest hard-errors with a nil
+ChangeSet. A partial diff is not reviewed. `/diffs` has no `overflow` field
+and no `access_raw_diffs` parameter; pagination is how large merge requests
+are delivered in full.
 
 ## Webhook (`crev serve`)
 

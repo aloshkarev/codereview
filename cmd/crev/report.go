@@ -9,7 +9,7 @@ import (
 	"gitlab.local/tools/codereview/internal/report"
 )
 
-func newReportCmd() *cobra.Command {
+func newReportCmd(flags *rootFlags) *cobra.Command {
 	var (
 		format  string
 		outPath string
@@ -32,7 +32,15 @@ func newReportCmd() *cobra.Command {
 			if err != nil {
 				return &exitError{code: 2, msg: err.Error()}
 			}
-			blob, err := renderReport(rep, format, "15.2.1")
+			schemaVersion := ""
+			if strings.EqualFold(format, "sast") {
+				cfg, err := loadConfig(flags.configPath)
+				if err != nil {
+					return &exitError{code: 2, msg: err.Error()}
+				}
+				schemaVersion = cfg.Publish.Artifacts.SASTSchemaVersion
+			}
+			blob, err := renderReport(rep, format, schemaVersion)
 			if err != nil {
 				return &exitError{code: 2, msg: err.Error()}
 			}

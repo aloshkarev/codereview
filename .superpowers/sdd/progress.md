@@ -359,6 +359,23 @@ Task 22: complete (see task-22-report.md)
   CodeCortex: `cortex mcp start` verified via --help, not a live Fetch.
   Concern: TestContextCanceledMidFlight flaked once then passed.
 
+Task 22 fix: complete (see task-22-fix-report.md)
+  Review CHANGES_REQUESTED (0 Critical, 3 Important, 4 Minor) plus two
+  confirmed defects the docs commit correctly deferred.
+  Analyzer timeout omitted/0 is 120s (exec.go defaultTimeout), not unbounded.
+  CI template passes --config /work/configs/crev.yaml and sets
+  CREV_GITLAB_URL from $CI_SERVER_URL. Out-of-tree container run from /tmp
+  with only documented variables reached the review (EXIT:0), not config load.
+  Flake: empty 200 decode ignored ctx.Err(); client now returns context.Canceled.
+  CGO_ENABLED=1 go test -race -count=20 ./internal/llm/ -run ContextCanceled ok.
+  crev report --format sast reads publish.artifacts.sast_schema_version.
+  Ingest migrated to paginated GET .../diffs (GitLab 15.7+; /changes deprecated,
+  removed in REST v5). collapsed/too_large remain a hard error (overflow
+  equivalent). SAST end_line emitted (min 1) when Finding.EndLine is 0.
+  gofmt/vet clean; CGO_ENABLED=1 go test ./... -count=1 ok.
+
+PLAN COMPLETE: tasks 1–22 (including review-fix rounds) are done.
+
 
 
 

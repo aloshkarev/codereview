@@ -294,6 +294,14 @@ func TestMRRunIngestsAndPublishes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mr_changes.json: %v", err)
 	}
+	var payload map[string]any
+	if err := json.Unmarshal(changesBody, &payload); err != nil {
+		t.Fatalf("mr_changes.json: %v", err)
+	}
+	diffsBody, err := json.Marshal(payload["changes"])
+	if err != nil {
+		t.Fatalf("mr diffs: %v", err)
+	}
 
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -301,8 +309,8 @@ func TestMRRunIngestsAndPublishes(t *testing.T) {
 		p := r.URL.Path
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case strings.Contains(p, "/merge_requests/7/changes"):
-			_, _ = w.Write(changesBody)
+		case strings.Contains(p, "/merge_requests/7/diffs"):
+			_, _ = w.Write(diffsBody)
 		case strings.Contains(p, "/merge_requests/7") && r.Method == http.MethodGet && !strings.Contains(p, "/notes") && !strings.Contains(p, "/discussions"):
 			_, _ = w.Write(mrBody)
 		case r.Method == http.MethodPost && strings.Contains(p, "/discussions") && !strings.Contains(p, "/notes"):

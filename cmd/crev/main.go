@@ -66,7 +66,7 @@ func newRoot() *cobra.Command {
 	root.AddCommand(newVersionCmd())
 	root.AddCommand(newReviewCmd(&flags))
 	root.AddCommand(newDoctorCmd(&flags))
-	root.AddCommand(newReportCmd())
+	root.AddCommand(newReportCmd(&flags))
 	root.AddCommand(newServeCmd(&flags))
 	return root
 }

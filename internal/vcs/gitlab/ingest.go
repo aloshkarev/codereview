@@ -3,7 +3,6 @@ package gitlab
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"strings"
 
@@ -13,8 +12,10 @@ import (
 	"gitlab.local/tools/codereview/internal/vcs/gitdiff"
 )
 
-// mrDiff is the per-file object from GET .../merge_requests/:iid/changes.
-// client-go's gitlab.Diff has no Binary field; the API sometimes sets one.
+const diffsPerPage = 100
+
+// mrDiff is the per-file object from GET .../merge_requests/:iid/diffs.
+// client-go's MergeRequestDiff has no Binary field; the API sometimes sets one.
 type mrDiff struct {
 	Diff        string `json:"diff"`
 	NewPath     string `json:"new_path"`
@@ -23,11 +24,8 @@ type mrDiff struct {
 	RenamedFile bool   `json:"renamed_file"`
 	DeletedFile bool   `json:"deleted_file"`
 	Binary      bool   `json:"binary"`
-}
-
-type mrChanges struct {
-	Changes  []*mrDiff `json:"changes"`
-	Overflow bool      `json:"overflow"`
+	Collapsed   bool   `json:"collapsed"`
+	TooLarge    bool   `json:"too_large"`
 }
 
 // FetchMergeRequest loads one merge request and its file diffs into a ChangeSet.
@@ -44,7 +42,7 @@ func (c *Client) FetchMergeRequest(ctx context.Context, project string, iid int)
 	if mr.DiffRefs.BaseSha == "" || mr.DiffRefs.StartSha == "" || mr.DiffRefs.HeadSha == "" {
 		return nil, fmt.Errorf("merge request %s!%d: diff_refs is incomplete (base_sha, start_sha, head_sha required)", project, iid)
 	}
-	diffs, err := c.mergeRequestChanges(ctx, project, iid)
+	diffs, err := c.mergeRequestDiffs(ctx, project, iid)
 	if err != nil {
 		return nil, err
 	}
@@ -88,47 +86,51 @@ func (c *Client) InstanceVersion(ctx context.Context) (string, string, error) {
 	return v.Version, v.Revision, nil
 }
 
-// mergeRequestChanges hits the same HTTP resource as
-// MergeRequestsService.GetMergeRequestChanges, which is deprecated in
-// client-go v2.58.1 in favour of ListMergeRequestDiffs. The typed method
-// unmarshals into MergeRequest, which no longer has a Changes field, so the
-// JSON array would be discarded. Completeness stays that of the non-paginated
-// /changes endpoint.
-func (c *Client) mergeRequestChanges(ctx context.Context, project string, iid int) ([]*mrDiff, error) {
-	payload, err := c.getMergeRequestChanges(ctx, project, iid, false)
-	if err != nil {
-		return nil, err
+// mergeRequestDiffs pages GET .../merge_requests/:iid/diffs (the replacement
+// for the deprecated non-paginated /changes endpoint). Collapsed or too_large
+// files are a truncated payload: refuse rather than review a partial diff.
+func (c *Client) mergeRequestDiffs(ctx context.Context, project string, iid int) ([]*mrDiff, error) {
+	var all []*mrDiff
+	page := int64(1)
+	for {
+		diffs, resp, err := c.getMergeRequestDiffsPage(ctx, project, iid, page)
+		if err != nil {
+			return nil, err
+		}
+		for _, d := range diffs {
+			if d == nil {
+				continue
+			}
+			if d.Collapsed || d.TooLarge {
+				return nil, fmt.Errorf("merge request %s!%d: GitLab truncated the merge request diff; a partial diff cannot be reviewed safely", project, iid)
+			}
+		}
+		all = append(all, diffs...)
+		if resp == nil || resp.NextPage == 0 {
+			return all, nil
+		}
+		if resp.NextPage == page {
+			return nil, fmt.Errorf("merge request %s!%d: GitLab diffs pagination did not advance", project, iid)
+		}
+		page = resp.NextPage
 	}
-	if !payload.Overflow {
-		return payload.Changes, nil
-	}
-	slog.Info("gitlab truncated the merge request diff; retrying with access_raw_diffs=true to bypass ordinary diff size limits",
-		"project", project, "iid", iid)
-	payload, err = c.getMergeRequestChanges(ctx, project, iid, true)
-	if err != nil {
-		return nil, err
-	}
-	if payload.Overflow {
-		return nil, fmt.Errorf("merge request %s!%d: GitLab truncated the merge request diff; a partial diff cannot be reviewed safely", project, iid)
-	}
-	return payload.Changes, nil
 }
 
-func (c *Client) getMergeRequestChanges(ctx context.Context, project string, iid int, accessRawDiffs bool) (*mrChanges, error) {
-	path := fmt.Sprintf("projects/%s/merge_requests/%d/changes", gogitlab.PathEscape(project), iid)
-	var opt any
-	if accessRawDiffs {
-		opt = &gogitlab.GetMergeRequestChangesOptions{AccessRawDiffs: gogitlab.Ptr(true)}
+func (c *Client) getMergeRequestDiffsPage(ctx context.Context, project string, iid int, page int64) ([]*mrDiff, *gogitlab.Response, error) {
+	path := fmt.Sprintf("projects/%s/merge_requests/%d/diffs", gogitlab.PathEscape(project), iid)
+	opt := &gogitlab.ListMergeRequestDiffsOptions{
+		ListOptions: gogitlab.ListOptions{Page: page, PerPage: diffsPerPage},
 	}
 	req, err := c.raw.NewRequest(http.MethodGet, path, opt, []gogitlab.RequestOptionFunc{gogitlab.WithContext(ctx)})
 	if err != nil {
-		return nil, wrapGitLabError("new merge request changes request", err, c.token)
+		return nil, nil, wrapGitLabError("new merge request diffs request", err, c.token)
 	}
-	var payload mrChanges
-	if _, err := c.raw.Do(req, &payload); err != nil {
-		return nil, wrapGitLabError("get merge request changes", err, c.token)
+	var payload []*mrDiff
+	resp, err := c.raw.Do(req, &payload)
+	if err != nil {
+		return nil, nil, wrapGitLabError("list merge request diffs", err, c.token)
 	}
-	return &payload, nil
+	return payload, resp, nil
 }
 
 func fileFromDiff(d *mrDiff) (model.FileChange, error) {

@@ -586,15 +586,13 @@ func Test400IsNotRetried(t *testing.T) {
 
 func TestContextCanceledMidFlight(t *testing.T) {
 	started := make(chan struct{})
-	release := make(chan struct{})
 	c, _ := newTestClient(t, testLLMConfig(""), "", nil, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		_ = r.Body.Close()
 		close(started)
-		select {
-		case <-release:
-		case <-t.Context().Done():
-		}
+		<-r.Context().Done()
+		// Returning without a body lets net/http complete an empty 200.
+		// roundTrip must still surface context.Canceled: the caller cancelled.
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
@@ -606,7 +604,6 @@ func TestContextCanceledMidFlight(t *testing.T) {
 	}()
 	<-started
 	cancel()
-	close(release)
 	err := <-errCh
 	if err == nil {
 		t.Fatal("expected cancellation error")

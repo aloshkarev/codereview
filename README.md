@@ -24,7 +24,7 @@ ingest → analyzers → index → triage → review → architecture → verify
 
 | Stage | What it does |
 | --- | --- |
-| ingest | GitLab merge-request diff (`--mr`) or local `git diff A..B` (`--diff`). A truncated GitLab diff is retried once with `access_raw_diffs=true`, then refused. |
+| ingest | GitLab merge-request diff (`--mr`) or local `git diff A..B` (`--diff`). `GET .../diffs` is paginated. A file with `collapsed` or `too_large` is refused: a partial diff is not reviewed. |
 | analyzers | Optional configured tools. A missing binary is a skip. An empty language list on the diff skips every analyzer (`no matching language`). |
 | index | Tree-sitter definitions for the checkout (callers, impact, enclosing definition). |
 | triage | Which (hunk, risk class) pairs become review passes. Rules first; the cheap model only for uncertain classes unless `consult_model` is false. |
@@ -126,13 +126,14 @@ make build
 ```
 
 `gitlab.url` is not required for `--diff`. `llm.base_url` is required.
-If the LLM is down the run still finishes: analyzers may skip, planned
-passes fail, the report is marked incomplete/degraded, artifacts are
-written to the working directory, and the process exits 1. That is a
-failed review, not a crash.
+If the LLM is down, planned passes that were scheduled fail open: the report
+is marked incomplete/degraded, artifacts are written, and the process exits 1.
+A diff with no reviewable hunks is a complete empty report (exit 0) even if
+vLLM is unreachable — nothing was planned, so nothing failed.
 
 `--dry-run` runs the same pipeline and writes nothing (no store, no
-artifacts, no publish HTTP).
+artifacts, no publish HTTP). `--diff` never opens the store; a non-dry
+`--diff` still writes the three artifact files.
 
 Artifacts written for a non-dry `--diff` (defaults):
 
@@ -152,8 +153,11 @@ variables:
 ```
 
 The template defines `crev_review`, merge-request pipelines only,
-`GIT_DEPTH: 0`, `allow_failure: false`. Set `CREV_GITLAB_TOKEN` (api
-scope) and point `CREV_LLM_BASE_URL` at vLLM. See
+`GIT_DEPTH: 0`, `allow_failure: false`. It passes
+`--config /work/configs/crev.yaml` (baked into the image) and sets
+`CREV_GITLAB_URL` from `$CI_SERVER_URL`. Set `CREV_GITLAB_TOKEN` (api
+scope; the token identity needs permission to create MR notes and commit
+statuses, typically Developer) and point `CREV_LLM_BASE_URL` at vLLM. See
 [docs/gitlab-setup.md](docs/gitlab-setup.md).
 
 ## Webhook usage

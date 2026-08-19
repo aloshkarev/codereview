@@ -325,6 +325,45 @@ func TestSASTShortFingerprintHashesBeforeUUID(t *testing.T) {
 	}
 }
 
+func TestSASTEmitsEndLineWhenFindingEndLineIsZero(t *testing.T) {
+	f := testFinding("r", "a.go", "t", model.SeverityInfo, 4)
+	f.EndLine = 0
+	raw, err := SAST(&Report{GeneratedAt: sastGeneratedAt, Findings: []model.Finding{f}}, "15.2.1")
+	if err != nil {
+		t.Fatalf("SAST: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	vulns, ok := parsed["vulnerabilities"].([]any)
+	if !ok || len(vulns) != 1 {
+		t.Fatalf("vulnerabilities = %v, want one object", parsed["vulnerabilities"])
+	}
+	v, ok := vulns[0].(map[string]any)
+	if !ok {
+		t.Fatalf("vulnerability type %T", vulns[0])
+	}
+	loc, ok := v["location"].(map[string]any)
+	if !ok {
+		t.Fatalf("location type %T", v["location"])
+	}
+	end, ok := loc["end_line"]
+	if !ok {
+		t.Fatal("location.end_line omitted when Finding.EndLine is 0")
+	}
+	n, ok := end.(float64)
+	if !ok {
+		t.Fatalf("end_line type %T, want number", end)
+	}
+	if n < 1 {
+		t.Errorf("end_line = %v, want >= 1 (schema minimum if present)", n)
+	}
+	if n != 4 {
+		t.Errorf("end_line = %v, want start_line 4 when Finding.EndLine is 0", n)
+	}
+}
+
 func TestSASTFirstByteIsObjectNoBOM(t *testing.T) {
 	raw, err := SAST(&Report{GeneratedAt: sastGeneratedAt}, "15.2.1")
 	if err != nil {

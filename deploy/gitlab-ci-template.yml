@@ -37,7 +37,9 @@
 #   CREV_LLM_API_KEY           — value of llm.api_key_env (default). Optional if the
 #                                endpoint does not require a key.
 #   CREV_LLM_BASE_URL          — overrides llm.base_url
-#   CREV_GITLAB_URL            — overrides gitlab.url
+#   CREV_GITLAB_URL            — overrides gitlab.url. This template sets it
+#                                from $CI_SERVER_URL so the including project
+#                                does not inherit the image YAML's gitlab.local.
 #   CREV_REVIEW_MIN_CONFIDENCE — overrides review.min_confidence
 #   CREV_DRY_RUN               — overrides publish.dry_run (true/false). Dry-run still
 #                                GETs the merge request; it writes no store, artifacts,
@@ -52,6 +54,7 @@ variables:
   # index. The merge-request diff itself is fetched from the GitLab API
   # (--mr), not from local git.
   GIT_DEPTH: "0"
+  CREV_GITLAB_URL: $CI_SERVER_URL
 
 crev_review:
   stage: test
@@ -62,7 +65,7 @@ crev_review:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   script:
-    - crev review --project "$CI_PROJECT_PATH" --mr "$CI_MERGE_REQUEST_IID"
+    - crev review --config /work/configs/crev.yaml --project "$CI_PROJECT_PATH" --mr "$CI_MERGE_REQUEST_IID"
   artifacts:
     when: always
     paths:

@@ -130,7 +130,7 @@ Each entry:
 | `args` | empty | `{{.Files}}` expands to one argument per changed file. |
 | `languages` | empty = unrestricted | Runs only when the diff names one of these (`c`, `cpp`, `rust`, `go`, `python`). An empty **request** language list (empty diff / unknown extensions) skips every analyzer with `no matching language`. |
 | `format` | required at construction | Parser key in `internal/analyzers/adapters.Registry`: `clang-tidy-text`, `clang-format-diff`, `cppcheck-xml`, `clippy-json`, `rustfmt-diff`, `govet-text`, `staticcheck-json`, `golangci-lint-json`, `ruff-json`, `mypy-json`, `sarif`, `format-diff`. Unknown format is a review error. |
-| `timeout` | `0` (no extra timeout in YAML default) | Per-run timeout. |
+| `timeout` | omitted / `0` → 120s (`internal/analyzers.exec` `defaultTimeout`) | Per-run timeout. YAML `0` or a missing field unmarshals as `Duration(0)`; the executor then substitutes 120 seconds. An omitted timeout is **not** unbounded. |
 | `optional` | `false` | Missing binary: skip if true; required analyzer failure sets `AnalyzerDegraded`. Reference YAML sets `optional: true` on every shipped analyzer. |
 | `env` | empty | Extra `KEY=value` for the child. |
 | `work_dir` | empty | Child working directory. |
@@ -154,7 +154,7 @@ MCP provider fields (reference YAML `codecortex`, **enabled: false**):
 | `type` | `mcp` or `builtin`. |
 | `name` | Required. |
 | `command` / `args` / `cwd` | Child process. `cwd` empty uses the crev process cwd. `command` required when `type` is `mcp`. |
-| `env` | Child env. Values that look like tokens are redacted from notes, logs, pack item strings, and child stderr. |
+| `env` | Child env. Non-empty `env` values are treated as secrets and stripped from notes/logs; child stderr is discarded. |
 | `tools` | Deny-by-default allowlist. Mapping entries must name a tool on it. |
 | `timeout` | Fallback per-call budget when `call_timeout` is omitted. Must be ≥ 0. |
 | `startup_timeout` | Handshake. Omitted → 15s. Explicit `0s` rejected. |

@@ -14,7 +14,7 @@ import (
 
 const testProject = "group/project"
 
-func mrTestServer(t *testing.T, mrBody, changesBody []byte) *httptest.Server {
+func mrTestServer(t *testing.T, mrBody, diffsBody []byte) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.EscapedPath()
@@ -23,8 +23,8 @@ func mrTestServer(t *testing.T, mrBody, changesBody []byte) *httptest.Server {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case strings.Contains(path, "/merge_requests/7/changes"):
-			_, _ = w.Write(changesBody)
+		case strings.Contains(path, "/merge_requests/7/diffs"):
+			_, _ = w.Write(diffsBody)
 		case strings.Contains(path, "/merge_requests/7"):
 			_, _ = w.Write(mrBody)
 		default:
@@ -33,8 +33,18 @@ func mrTestServer(t *testing.T, mrBody, changesBody []byte) *httptest.Server {
 	}))
 }
 
+func diffsJSONFromChangesFixture(t *testing.T) []byte {
+	t.Helper()
+	payload := mustJSON(t, testdata(t, "mr_changes.json"))
+	body, err := json.Marshal(payload["changes"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
 func TestFetchMergeRequest(t *testing.T) {
-	srv := mrTestServer(t, testdata(t, "mr.json"), testdata(t, "mr_changes.json"))
+	srv := mrTestServer(t, testdata(t, "mr.json"), diffsJSONFromChangesFixture(t))
 	t.Cleanup(srv.Close)
 
 	c := newTestClient(t, srv)
@@ -189,7 +199,7 @@ func TestFetchMergeRequestEmptyTextDiffIsNotBinary(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := mrTestServer(t, testdata(t, "mr.json"), changesBody(t, false, []any{tc.file}))
+			srv := mrTestServer(t, testdata(t, "mr.json"), diffsBody(t, []any{tc.file}))
 			t.Cleanup(srv.Close)
 
 			c := newTestClient(t, srv)
@@ -213,7 +223,7 @@ func TestFetchMergeRequestEmptyTextDiffIsNotBinary(t *testing.T) {
 }
 
 func TestFetchMergeRequestBinaryFromDiffPrefix(t *testing.T) {
-	srv := mrTestServer(t, testdata(t, "mr.json"), changesBody(t, false, []any{
+	srv := mrTestServer(t, testdata(t, "mr.json"), diffsBody(t, []any{
 		map[string]any{
 			"old_path":     "assets/logo.png",
 			"new_path":     "assets/logo.png",
@@ -240,8 +250,59 @@ func TestFetchMergeRequestBinaryFromDiffPrefix(t *testing.T) {
 	}
 }
 
-func TestFetchMergeRequestOverflowRetriesWithAccessRawDiffs(t *testing.T) {
-	truncated := changesBody(t, true, []any{
+func TestFetchMergeRequestCollapsedDiffIsHardError(t *testing.T) {
+	truncated := diffsBody(t, []any{
+		map[string]any{
+			"old_path":     "hello.go",
+			"new_path":     "hello.go",
+			"new_file":     false,
+			"renamed_file": false,
+			"deleted_file": false,
+			"collapsed":    true,
+			"too_large":    false,
+			"diff":         "",
+		},
+	})
+	assertTruncatedDiffHardError(t, truncated)
+}
+
+func TestFetchMergeRequestTooLargeDiffIsHardError(t *testing.T) {
+	truncated := diffsBody(t, []any{
+		map[string]any{
+			"old_path":     "hello.go",
+			"new_path":     "hello.go",
+			"new_file":     false,
+			"renamed_file": false,
+			"deleted_file": false,
+			"collapsed":    false,
+			"too_large":    true,
+			"diff":         "",
+		},
+	})
+	assertTruncatedDiffHardError(t, truncated)
+}
+
+func assertTruncatedDiffHardError(t *testing.T, body []byte) {
+	t.Helper()
+	srv := mrTestServer(t, testdata(t, "mr.json"), body)
+	t.Cleanup(srv.Close)
+
+	c := newTestClient(t, srv)
+	cs, err := c.FetchMergeRequest(context.Background(), testProject, 7)
+	if cs != nil {
+		t.Error("ChangeSet must be nil when GitLab truncates the diff")
+	}
+	assertNoToken(t, err)
+	msg := err.Error()
+	for _, want := range []string{testProject + "!7", "truncated", "partial"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error missing %q", want)
+		}
+	}
+}
+
+func TestFetchMergeRequestPaginatesDiffs(t *testing.T) {
+	page1 := diffsBody(t, []any{
 		map[string]any{
 			"old_path":     "hello.go",
 			"new_path":     "hello.go",
@@ -251,21 +312,30 @@ func TestFetchMergeRequestOverflowRetriesWithAccessRawDiffs(t *testing.T) {
 			"diff":         "@@ -1,1 +1,1 @@\n-old\n+new\n",
 		},
 	})
-	full := changesBody(t, false, nil)
-
-	var first, retry int
+	page2 := diffsBody(t, []any{
+		map[string]any{
+			"old_path":     "src/app.cpp",
+			"new_path":     "src/app.cpp",
+			"new_file":     true,
+			"renamed_file": false,
+			"deleted_file": false,
+			"diff":         "@@ -0,0 +1,1 @@\n+int main() { return 0; }\n",
+		},
+	})
+	var pages []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.EscapedPath()
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case strings.Contains(path, "/merge_requests/7/changes"):
-			if r.URL.Query().Get("access_raw_diffs") == "true" {
-				retry++
-				_, _ = w.Write(full)
+		case strings.Contains(path, "/merge_requests/7/diffs"):
+			pages = append(pages, r.URL.Query().Get("page"))
+			if r.URL.Query().Get("page") == "2" {
+				_, _ = w.Write(page2)
 				return
 			}
-			first++
-			_, _ = w.Write(truncated)
+			w.Header().Set("X-Next-Page", "2")
+			w.Header().Set("X-Page", "1")
+			_, _ = w.Write(page1)
 		case strings.Contains(path, "/merge_requests/7"):
 			_, _ = w.Write(testdata(t, "mr.json"))
 		default:
@@ -277,62 +347,14 @@ func TestFetchMergeRequestOverflowRetriesWithAccessRawDiffs(t *testing.T) {
 	c := newTestClient(t, srv)
 	cs, err := c.FetchMergeRequest(context.Background(), testProject, 7)
 	fatalErr(t, "FetchMergeRequest", err)
-	if first != 1 {
-		t.Errorf("first changes requests = %d, want 1", first)
-	}
-	if retry != 1 {
-		t.Errorf("access_raw_diffs retries = %d, want 1", retry)
+	if len(pages) != 2 {
+		t.Fatalf("diff pages = %v, want 2", pages)
 	}
 	if _, ok := cs.FileByNewPath("hello.go"); !ok {
-		t.Fatal("retry result missing hello.go")
+		t.Fatal("missing hello.go from page 1")
 	}
 	if _, ok := cs.FileByNewPath("src/app.cpp"); !ok {
-		t.Fatal("retry must use the full overflow=false payload, not the truncated first response")
-	}
-}
-
-func TestFetchMergeRequestOverflowRetryStillTruncated(t *testing.T) {
-	truncated := changesBody(t, true, []any{
-		map[string]any{
-			"old_path":     "hello.go",
-			"new_path":     "hello.go",
-			"new_file":     false,
-			"renamed_file": false,
-			"deleted_file": false,
-			"diff":         "@@ -1,1 +1,1 @@\n-old\n+new\n",
-		},
-	})
-
-	var changesHits int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.EscapedPath()
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case strings.Contains(path, "/merge_requests/7/changes"):
-			changesHits++
-			_, _ = w.Write(truncated)
-		case strings.Contains(path, "/merge_requests/7"):
-			_, _ = w.Write(testdata(t, "mr.json"))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(srv.Close)
-
-	c := newTestClient(t, srv)
-	cs, err := c.FetchMergeRequest(context.Background(), testProject, 7)
-	if cs != nil {
-		t.Error("ChangeSet must be nil when GitLab truncates the diff")
-	}
-	assertNoToken(t, err)
-	if changesHits != 2 {
-		t.Errorf("changes requests = %d, want 2 (initial + access_raw_diffs retry)", changesHits)
-	}
-	msg := err.Error()
-	for _, want := range []string{testProject + "!7", "truncated", "partial"} {
-		if !strings.Contains(msg, want) {
-			t.Errorf("error missing %q", want)
-		}
+		t.Fatal("missing src/app.cpp from page 2")
 	}
 }
 
@@ -351,20 +373,20 @@ func TestFetchMergeRequestNotFound(t *testing.T) {
 	assertNoToken(t, err)
 }
 
-func TestFetchMergeRequestMalformedChangesJSON(t *testing.T) {
-	srv := mrTestServer(t, testdata(t, "mr.json"), []byte(`{"changes":`))
+func TestFetchMergeRequestMalformedDiffsJSON(t *testing.T) {
+	srv := mrTestServer(t, testdata(t, "mr.json"), []byte(`[{"diff":`))
 	t.Cleanup(srv.Close)
 
 	c := newTestClient(t, srv)
 	cs, err := c.FetchMergeRequest(context.Background(), testProject, 7)
 	if cs != nil {
-		t.Error("ChangeSet must be nil on malformed changes JSON")
+		t.Error("ChangeSet must be nil on malformed diffs JSON")
 	}
 	assertNoToken(t, err)
 }
 
-func TestFetchMergeRequestEmptyChanges(t *testing.T) {
-	srv := mrTestServer(t, testdata(t, "mr.json"), changesBody(t, false, []any{}))
+func TestFetchMergeRequestEmptyDiffs(t *testing.T) {
+	srv := mrTestServer(t, testdata(t, "mr.json"), diffsBody(t, []any{}))
 	t.Cleanup(srv.Close)
 
 	c := newTestClient(t, srv)
@@ -377,14 +399,14 @@ func TestFetchMergeRequestEmptyChanges(t *testing.T) {
 
 func TestFetchMergeRequestSubgroupProjectPathEscape(t *testing.T) {
 	const project = "group/subgroup/project"
-	var mrPath, changesPath string
+	var mrPath, diffsPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.EscapedPath()
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case strings.Contains(path, "/merge_requests/7/changes"):
-			changesPath = path
-			_, _ = w.Write(testdata(t, "mr_changes.json"))
+		case strings.Contains(path, "/merge_requests/7/diffs"):
+			diffsPath = path
+			_, _ = w.Write(diffsJSONFromChangesFixture(t))
 		case strings.Contains(path, "/merge_requests/7"):
 			mrPath = path
 			_, _ = w.Write(testdata(t, "mr.json"))
@@ -401,12 +423,12 @@ func TestFetchMergeRequestSubgroupProjectPathEscape(t *testing.T) {
 		t.Errorf("ProjectPath = %q, want %q", cs.ProjectPath, project)
 	}
 	wantMR := "/api/v4/projects/group%2Fsubgroup%2Fproject/merge_requests/7"
-	wantChanges := "/api/v4/projects/group%2Fsubgroup%2Fproject/merge_requests/7/changes"
+	wantDiffs := "/api/v4/projects/group%2Fsubgroup%2Fproject/merge_requests/7/diffs"
 	if mrPath != wantMR {
 		t.Errorf("MR path = %q, want %q", mrPath, wantMR)
 	}
-	if changesPath != wantChanges {
-		t.Errorf("changes path = %q, want %q", changesPath, wantChanges)
+	if diffsPath != wantDiffs {
+		t.Errorf("diffs path = %q, want %q", diffsPath, wantDiffs)
 	}
 }
 
@@ -417,7 +439,7 @@ func TestFetchMergeRequestMissingDiffRefs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := mrTestServer(t, body, testdata(t, "mr_changes.json"))
+	srv := mrTestServer(t, body, diffsJSONFromChangesFixture(t))
 	t.Cleanup(srv.Close)
 
 	c := newTestClient(t, srv)
@@ -439,7 +461,7 @@ func TestFetchMergeRequestEmptyHeadSHA(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := mrTestServer(t, body, testdata(t, "mr_changes.json"))
+	srv := mrTestServer(t, body, diffsJSONFromChangesFixture(t))
 	t.Cleanup(srv.Close)
 
 	c := newTestClient(t, srv)
@@ -462,14 +484,12 @@ func TestFetchMergeRequestUnauthorizedBodyDoesNotLeakToken(t *testing.T) {
 	assertNoToken(t, err)
 }
 
-func changesBody(t *testing.T, overflow bool, files []any) []byte {
+func diffsBody(t *testing.T, files []any) []byte {
 	t.Helper()
-	payload := mustJSON(t, testdata(t, "mr_changes.json"))
-	payload["overflow"] = overflow
-	if files != nil {
-		payload["changes"] = files
+	if files == nil {
+		files = []any{}
 	}
-	body, err := json.Marshal(payload)
+	body, err := json.Marshal(files)
 	if err != nil {
 		t.Fatal(err)
 	}

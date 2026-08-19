@@ -360,6 +360,9 @@ func (c *Client) roundTrip(ctx context.Context, body []byte) (Response, bool, ti
 
 	var parsed chatResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
+		if ctx.Err() != nil {
+			return Response{}, false, 0, fmt.Errorf("llm: %w", ctx.Err())
+		}
 		return Response{}, false, 0, fmt.Errorf("llm: decode response: %w", err)
 	}
 	if len(parsed.Choices) == 0 {

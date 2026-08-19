@@ -76,7 +76,7 @@ type sastIdent struct {
 type sastFileLocation struct {
 	File      string `json:"file"`
 	StartLine int    `json:"start_line"`
-	EndLine   int    `json:"end_line,omitempty"`
+	EndLine   int    `json:"end_line"`
 }
 
 func SAST(r *Report, schemaVersion string) ([]byte, error) {
@@ -170,12 +170,15 @@ func sastVulnerability(f model.Finding) sastVuln {
 	if cwe, ok := cweIdentifier(f.CWE); ok {
 		ids = append(ids, cwe)
 	}
+	start := positiveLine(f.Line)
+	end := f.EndLine
+	if end <= 0 {
+		end = start
+	}
 	loc := sastFileLocation{
 		File:      repoRelPath(f.Path),
-		StartLine: positiveLine(f.Line),
-	}
-	if f.EndLine > 0 {
-		loc.EndLine = f.EndLine
+		StartLine: start,
+		EndLine:   end,
 	}
 	return sastVuln{
 		ID:          vulnerabilityID(findingFingerprint(f)),
