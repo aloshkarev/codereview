@@ -18,10 +18,31 @@ func testFinding(rule, path, title string, sev model.Severity, line int) model.F
 	}
 }
 
-func TestMaxSeverityEmptyIsInfo(t *testing.T) {
+func TestMaxSeverityEmptyIsBelowInfo(t *testing.T) {
 	r := &Report{}
-	if got := r.MaxSeverity(); got != model.SeverityInfo {
-		t.Errorf("MaxSeverity() = %q, want %q", got, model.SeverityInfo)
+	if got := r.MaxSeverity(); got != "" {
+		t.Errorf("MaxSeverity() = %q, want empty (below info)", got)
+	}
+	if r.MaxSeverity().Rank() >= model.SeverityInfo.Rank() {
+		t.Error("empty MaxSeverity must rank below info")
+	}
+	if r.ExceedsGate("info") {
+		t.Error(`empty report ExceedsGate("info") = true, want false`)
+	}
+}
+
+func TestExceedsGateEmptyReportIsBelowEveryGate(t *testing.T) {
+	r := &Report{}
+	for _, gate := range []string{"info", "minor", "major", "critical", "blocker", "none", ""} {
+		if r.ExceedsGate(gate) {
+			t.Errorf("empty ExceedsGate(%q) = true, want false", gate)
+		}
+	}
+	infoOnly := &Report{Findings: []model.Finding{
+		testFinding("a", "a.go", "info", model.SeverityInfo, 1),
+	}}
+	if !infoOnly.ExceedsGate("info") {
+		t.Error("a real info finding must still meet the info gate")
 	}
 }
 

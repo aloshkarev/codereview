@@ -75,7 +75,7 @@ func (a *Aggregate) Run(ctx context.Context, st *State) error {
 	reviewDegraded := st.ReviewRun != nil && st.ReviewRun.Degraded
 	verifyDegraded := st.VerifyRun != nil && st.VerifyRun.Degraded
 	planDegraded := st.Plan != nil && st.Plan.Degraded
-	degraded := planDegraded || reviewDegraded || verifyDegraded || incomplete
+	degraded := planDegraded || reviewDegraded || verifyDegraded || incomplete || st.AnalyzerDegraded
 
 	cappedByFile := map[string]int{}
 	for _, d := range capped {

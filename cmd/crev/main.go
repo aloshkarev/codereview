@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 	"gitlab.local/tools/codereview/internal/config"
@@ -109,7 +110,7 @@ func loggerFor(cfg *config.Config, logLevel string) *slog.Logger {
 }
 
 func interruptContext(parent context.Context) (context.Context, context.CancelFunc) {
-	return signal.NotifyContext(parent, os.Interrupt)
+	return signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 }
 
 func writeAtomic(path string, data []byte) error {

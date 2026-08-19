@@ -37,7 +37,7 @@ func Doctor(ctx context.Context, cfg *config.Config, log *slog.Logger) DoctorRes
 	var checks []Check
 	checks = append(checks, Check{Name: "config", OK: true, Detail: "loaded"})
 	for _, a := range cfg.Analyzers {
-		checks = append(checks, checkAnalyzer(a))
+		checks = append(checks, checkAnalyzer(ctx, a))
 	}
 	checks = append(checks, checkLLM(ctx, cfg))
 	tok, api := checkGitLab(ctx, cfg)
@@ -61,8 +61,11 @@ func Doctor(ctx context.Context, cfg *config.Config, log *slog.Logger) DoctorRes
 	return DoctorResult{Checks: checks, OK: ok}
 }
 
-func checkAnalyzer(a config.Analyzer) Check {
+func checkAnalyzer(ctx context.Context, a config.Analyzer) Check {
 	name := "analyzer:" + a.Name
+	if isClippyAnalyzer(a) {
+		return checkClippy(ctx, name, a)
+	}
 	path, err := exec.LookPath(a.Command)
 	if err == nil {
 		return Check{Name: name, OK: true, Detail: "present at " + path}
@@ -72,6 +75,40 @@ func checkAnalyzer(a config.Analyzer) Check {
 		return Check{Name: name, OK: true, Skipped: true, Detail: detail}
 	}
 	return Check{Name: name, Detail: detail}
+}
+
+func isClippyAnalyzer(a config.Analyzer) bool {
+	if a.Name == "clippy" {
+		return true
+	}
+	return a.Command == "cargo" && len(a.Args) > 0 && a.Args[0] == "clippy"
+}
+
+// checkClippy probes the clippy component, not merely cargo. LookPath("cargo")
+// is the same class of lie as treating `go` as `go vet`.
+func checkClippy(ctx context.Context, name string, a config.Analyzer) Check {
+	if path, err := exec.LookPath("clippy-driver"); err == nil {
+		return Check{Name: name, OK: true, Detail: "present at " + path}
+	}
+	cargo, err := exec.LookPath("cargo")
+	if err != nil {
+		detail := `binary "cargo" not found`
+		if a.Optional {
+			return Check{Name: name, OK: true, Skipped: true, Detail: detail}
+		}
+		return Check{Name: name, Detail: detail}
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, doctorHTTPTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(probeCtx, cargo, "clippy", "-V")
+	if err := cmd.Run(); err != nil {
+		detail := "cargo clippy -V failed (clippy component missing?)"
+		if a.Optional {
+			return Check{Name: name, OK: true, Skipped: true, Detail: detail}
+		}
+		return Check{Name: name, Detail: detail}
+	}
+	return Check{Name: name, OK: true, Detail: "present at " + cargo + " (cargo clippy)"}
 }
 
 func checkLLM(ctx context.Context, cfg *config.Config) Check {

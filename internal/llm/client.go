@@ -103,11 +103,12 @@ type Client struct {
 	http     *http.Client
 	endpoint string
 
-	mu     sync.Mutex
-	failed [4]bool
-	usage  Usage
-	dump   string
-	closed bool
+	mu          sync.Mutex
+	failed      [4]bool
+	endpointErr error
+	usage       Usage
+	dump        string
+	closed      bool
 
 	sleep  func(context.Context, time.Duration) error
 	jitter func(attempt int, base time.Duration) time.Duration

@@ -23,6 +23,10 @@ type Result struct {
 	SkipReason string
 	Duration   time.Duration
 	Err        error
+	// Required is true when a failure must degrade the review. Optional
+	// analyzers skip on a missing binary (Err stays nil); a required
+	// analyzer that errors is not a clean complete run.
+	Required bool
 }
 
 type Analyzer interface {

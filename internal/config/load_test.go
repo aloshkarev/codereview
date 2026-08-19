@@ -170,16 +170,6 @@ func TestValidateRejects(t *testing.T) {
 		wantSub string
 	}{
 		{
-			name: "empty gitlab.url",
-			yaml: `
-gitlab:
-  url: ""
-llm:
-  base_url: http://127.0.0.1:8000/v1
-`,
-			wantSub: "gitlab.url",
-		},
-		{
 			name: "relative gitlab.url",
 			yaml: `
 gitlab:
@@ -480,31 +470,46 @@ review:
 }
 
 func TestDefaultValidateRequiresOperatorFields(t *testing.T) {
-	// Default() fills every product default. Validate still requires the operator
-	// to supply gitlab.url (GitLab instance) and llm.base_url (LLM endpoint);
-	// those cannot be guessed. Other Validate-checked fields (structured_output,
-	// fail_on, min_confidence) have defaults, so they are not operator-required.
+	// Default() fills every product default. Validate requires llm.base_url
+	// (the LLM endpoint cannot be guessed). gitlab.url is required only
+	// for --mr via RequireGitLabURL, so a local --diff YAML may omit it.
 	cfg := Default()
 	err := cfg.Validate()
 	if err == nil {
-		t.Fatal("Default() must not pass Validate without operator URLs")
-	}
-	if !strings.Contains(err.Error(), "gitlab.url") {
-		t.Fatalf("first missing operator field should be gitlab.url, got %v", err)
-	}
-
-	cfg.GitLab.URL = "https://gitlab.example.com"
-	err = cfg.Validate()
-	if err == nil {
-		t.Fatal("Default() with only gitlab.url must still fail on llm.base_url")
+		t.Fatal("Default() must not pass Validate without llm.base_url")
 	}
 	if !strings.Contains(err.Error(), "llm.base_url") {
-		t.Fatalf("second missing operator field should be llm.base_url, got %v", err)
+		t.Fatalf("missing operator field should be llm.base_url, got %v", err)
 	}
 
 	cfg.LLM.BaseURL = "http://127.0.0.1:8000/v1"
 	if err := cfg.Validate(); err != nil {
-		t.Fatalf("Default() plus operator URLs should Validate: %v", err)
+		t.Fatalf("Default() plus llm.base_url should Validate without gitlab.url: %v", err)
+	}
+
+	if err := cfg.RequireGitLabURL(); err == nil {
+		t.Fatal("RequireGitLabURL must fail when gitlab.url is empty")
+	}
+
+	cfg.GitLab.URL = "https://gitlab.example.com"
+	if err := cfg.RequireGitLabURL(); err != nil {
+		t.Fatalf("RequireGitLabURL with a URL: %v", err)
+	}
+}
+
+func TestLoadYAMLWithoutGitLabURL(t *testing.T) {
+	path := writeConfig(t, `
+llm:
+  base_url: http://127.0.0.1:8000/v1
+store:
+  enabled: false
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load without gitlab.url: %v", err)
+	}
+	if cfg.GitLab.URL != "" {
+		t.Errorf("gitlab.url = %q, want empty", cfg.GitLab.URL)
 	}
 }
 

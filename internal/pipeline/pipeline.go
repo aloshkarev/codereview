@@ -30,6 +30,9 @@ type State struct {
 	Summary   string
 	Stats     report.Stats
 	Report    *report.Report
+	// AnalyzerDegraded is set when a required analyzer returns Err.
+	// Aggregate copies it onto Report.Degraded so the run cannot look clean.
+	AnalyzerDegraded bool
 }
 
 type PassOutcome string

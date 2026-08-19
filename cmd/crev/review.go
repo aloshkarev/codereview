@@ -34,6 +34,9 @@ func newReviewCmd(flags *rootFlags) *cobra.Command {
 			if failOn != "" && !knownFailOnFlag(failOn) {
 				return &exitError{code: 2, msg: fmt.Sprintf("unknown --fail-on %q (want none, info, minor, major, critical, or blocker)", failOn)}
 			}
+			if failOn != "" {
+				failOn = strings.ToLower(failOn)
+			}
 			switch strings.ToLower(format) {
 			case "", "text", "json", "markdown":
 			default:
@@ -89,7 +92,7 @@ func newReviewCmd(flags *rootFlags) *cobra.Command {
 	cmd.Flags().IntVar(&mrIID, "mr", 0, "merge request IID")
 	cmd.Flags().StringVar(&diff, "diff", "", "local git revision range A..B")
 	cmd.Flags().StringVar(&repo, "repo", ".", "repository root")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "run the pipeline and write nothing (no GitLab, store, or artifacts)")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "run the pipeline and write nothing (no store, artifacts, or publish HTTP). --mr still GETs the merge request; --diff makes no GitLab call")
 	cmd.Flags().StringVar(&format, "format", "text", "output format: text, json, markdown")
 	cmd.Flags().StringVar(&outPath, "out", "", "write the formatted report to this path")
 	cmd.Flags().StringVar(&failOn, "fail-on", "", "severity gate (default from config)")

@@ -223,6 +223,9 @@ func TestLocalDiffProducesReportWritesArtifactsNoGitLab(t *testing.T) {
 	if len(out.ArtifactsWritten) != 3 {
 		t.Fatalf("artifacts = %v, want 3", out.ArtifactsWritten)
 	}
+	if rep.GeneratedAt.IsZero() {
+		t.Fatal("GeneratedAt is zero; aggregate must stamp it (app must not paper over)")
+	}
 	for _, p := range out.ArtifactsWritten {
 		if _, err := os.Stat(p); err != nil {
 			t.Errorf("missing artifact %s: %v", p, err)
@@ -356,6 +359,17 @@ func TestMRRunIngestsAndPublishes(t *testing.T) {
 	if out.SummaryNoteID == 0 && out.InlineCreated == 0 && out.CommitStatus == "" {
 		t.Fatalf("empty publish outcome: %+v", out)
 	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Change == nil || rep.Change.RepoRoot != abs {
+		got := ""
+		if rep.Change != nil {
+			got = rep.Change.RepoRoot
+		}
+		t.Fatalf("Change.RepoRoot = %q, want abs --repo %q", got, abs)
+	}
 }
 
 func TestExitCodeEveryGateAndExecutionError(t *testing.T) {
@@ -365,13 +379,19 @@ func TestExitCodeEveryGateAndExecutionError(t *testing.T) {
 			Fingerprint: "fp",
 		}}}
 	}
+	empty := &report.Report{}
+	degraded := &report.Report{Degraded: true}
+	incomplete := &report.Report{Incomplete: true}
 	gates := []string{"info", "minor", "major", "critical", "blocker"}
 	ranks := []model.Severity{
 		model.SeverityInfo, model.SeverityMinor, model.SeverityMajor,
 		model.SeverityCritical, model.SeverityBlocker,
 	}
+
 	for i, gate := range gates {
-		// below gate
+		if got := ExitCode(empty, gate); got != 0 {
+			t.Errorf("empty vs %s = %d, want 0", gate, got)
+		}
 		if i > 0 {
 			below := ranks[i-1]
 			if got := ExitCode(find(below), gate); got != 0 {
@@ -388,7 +408,22 @@ func TestExitCodeEveryGateAndExecutionError(t *testing.T) {
 		}
 	}
 	if got := ExitCode(find(model.SeverityBlocker), "none"); got != 0 {
-		t.Errorf("none gate = %d, want 0", got)
+		t.Errorf("blocker vs none = %d, want 0", got)
+	}
+	if got := ExitCode(empty, "none"); got != 0 {
+		t.Errorf("empty vs none = %d, want 0", got)
+	}
+	if got := ExitCode(empty, ""); got != 0 {
+		t.Errorf("empty vs omitted = %d, want 0", got)
+	}
+	if got := ExitCode(degraded, "critical"); got != 1 {
+		t.Errorf("degraded vs critical = %d, want 1", got)
+	}
+	if got := ExitCode(degraded, "none"); got != 1 {
+		t.Errorf("degraded vs none = %d, want 1", got)
+	}
+	if got := ExitCode(incomplete, "critical"); got != 1 {
+		t.Errorf("incomplete vs critical = %d, want 1", got)
 	}
 	if got := ExitCode(nil, "critical"); got != 2 {
 		t.Errorf("nil report = %d, want 2", got)
@@ -396,17 +431,14 @@ func TestExitCodeEveryGateAndExecutionError(t *testing.T) {
 	if got := ExitCode(find(model.SeverityInfo), "not-a-gate"); got != 2 {
 		t.Errorf("unknown fail-on = %d, want 2", got)
 	}
-	clean := &report.Report{}
-	if got := ExitCode(clean, "critical"); got != 0 {
-		t.Errorf("clean = %d, want 0", got)
+	if got := ExitCode(find(model.SeverityInfo), "banana"); got != 2 {
+		t.Errorf("unknown banana = %d, want 2", got)
 	}
-	degraded := &report.Report{Degraded: true}
-	if got := ExitCode(degraded, "critical"); got != 1 {
-		t.Errorf("degraded = %d, want 1", got)
+	if got := ExitCode(empty, "CRITICAL"); got != 0 {
+		t.Errorf("empty vs CRITICAL = %d, want 0 (normalise before compare)", got)
 	}
-	incomplete := &report.Report{Incomplete: true}
-	if got := ExitCode(incomplete, "critical"); got != 1 {
-		t.Errorf("incomplete = %d, want 1", got)
+	if got := ExitCode(find(model.SeverityCritical), "CRITICAL"); got != 1 {
+		t.Errorf("critical finding vs CRITICAL = %d, want 1", got)
 	}
 }
 
@@ -526,6 +558,9 @@ func TestNoFindingsExitsCleanly(t *testing.T) {
 	}
 	if ExitCode(rep, "critical") != 0 {
 		t.Fatalf("exit = %d, want 0 for a complete empty review", ExitCode(rep, "critical"))
+	}
+	if ExitCode(rep, "info") != 0 {
+		t.Fatalf("exit vs info = %d, want 0 for a complete empty review", ExitCode(rep, "info"))
 	}
 }
 
@@ -665,4 +700,134 @@ func TestDecodeJSONRejectsTruncated(t *testing.T) {
 		t.Fatal("empty object succeeded")
 	}
 	_ = io.Discard
+}
+
+func TestAnalyzersSkippedReachesReport(t *testing.T) {
+	dir, rev := wipeRepo(t)
+	cfg := testCFG(t)
+	cfg.GitLab.Project = ""
+	rep, _, err := Review(context.Background(), cfg, ReviewOptions{
+		DiffRange: rev,
+		RepoRoot:  dir,
+		Deps: Deps{
+			Completer: llm.NewFake(map[string]string{"review": `{"findings":[]}`}),
+			Analyzers: []analyzers.Analyzer{
+				fakeAnalyzer{name: "clippy", langs: []model.Language{model.LangRust}},
+				fakeAnalyzer{name: "govet", langs: []model.Language{model.LangGo}, findings: []model.Finding{analyzerFinding()}},
+			},
+		},
+	}, discardLog())
+	if err != nil {
+		t.Fatalf("Review: %v", err)
+	}
+	if !containsName(rep.Stats.AnalyzersSkipped, "clippy") {
+		t.Fatalf("AnalyzersSkipped = %v, want clippy", rep.Stats.AnalyzersSkipped)
+	}
+	if !containsName(rep.Stats.AnalyzersRun, "govet") {
+		t.Fatalf("AnalyzersRun = %v, want govet", rep.Stats.AnalyzersRun)
+	}
+}
+
+func TestRequiredAnalyzerErrorDegrades(t *testing.T) {
+	dir, rev := wipeRepo(t)
+	cfg := testCFG(t)
+	cfg.GitLab.Project = ""
+	rep, _, err := Review(context.Background(), cfg, ReviewOptions{
+		DiffRange: rev,
+		RepoRoot:  dir,
+		Deps: Deps{
+			Completer: llm.NewFake(map[string]string{"review": `{"findings":[]}`}),
+			Analyzers: []analyzers.Analyzer{requiredFailAnalyzer{name: "govet"}},
+		},
+	}, discardLog())
+	if err != nil {
+		t.Fatalf("Review: %v", err)
+	}
+	if !rep.Degraded {
+		t.Fatal("required analyzer error must degrade the report")
+	}
+	if ExitCode(rep, "none") != 1 {
+		t.Fatalf("exit = %d, want 1", ExitCode(rep, "none"))
+	}
+}
+
+func TestMRRequiresGitLabURL(t *testing.T) {
+	cfg := testCFG(t)
+	cfg.GitLab.URL = ""
+	_, _, err := Review(context.Background(), cfg, ReviewOptions{
+		Project:  "group/project",
+		MRIID:    7,
+		RepoRoot: t.TempDir(),
+	}, discardLog())
+	if err == nil || !strings.Contains(err.Error(), "gitlab.url") {
+		t.Fatalf("error = %v, want gitlab.url required for --mr", err)
+	}
+}
+
+func TestArchitectureFindingIsVerifiedInWiredPipeline(t *testing.T) {
+	dir, rev := archGitRepo(t)
+	cfg := testCFG(t)
+	cfg.GitLab.Project = ""
+	cfg.Review.Architecture.Enabled = boolPtr(true)
+	openSig := "func Open() (Handle, error) {"
+	callerLine := "if err := api.Open(); err != nil {"
+	archJSON := fmt.Sprintf(
+		`{"findings":[{"rule_id":"crev.architecture.api-break","title":"Open signature break","description":"Open now returns (Handle, error); if err := api.Open() still unpacks a single error and would not compile.","severity":"major","confidence":0.9,"path":"cmd/app/main.go","start_line":6,"end_line":6,"evidence":[{"path":"internal/api/open.go","start_line":5,"end_line":5,"snippet":%q},{"path":"cmd/app/main.go","start_line":6,"end_line":6,"snippet":%q}],"suggestion":"update callers","cwe":""}]}`,
+		openSig, callerLine,
+	)
+	fake := llm.NewFake(map[string]string{
+		"review":       `{"findings":[]}`,
+		"architecture": archJSON,
+	})
+	rep, _, err := Review(context.Background(), cfg, ReviewOptions{
+		DiffRange: rev,
+		RepoRoot:  dir,
+		Deps:      Deps{Completer: fake},
+	}, discardLog())
+	if err != nil {
+		t.Fatalf("Review: %v", err)
+	}
+	var saw bool
+	for _, f := range rep.Findings {
+		if f.RuleID == "crev.architecture.api-break" && f.Verified {
+			saw = true
+			break
+		}
+	}
+	if !saw {
+		t.Fatalf("architecture finding not verified in report: %+v notes=%v", titles(rep), rep.Notes)
+	}
+}
+
+func containsName(names []string, want string) bool {
+	for _, n := range names {
+		if n == want {
+			return true
+		}
+	}
+	return false
+}
+
+type requiredFailAnalyzer struct{ name string }
+
+func (r requiredFailAnalyzer) Name() string { return r.name }
+
+func (r requiredFailAnalyzer) Supports(model.Language) bool { return true }
+
+func (r requiredFailAnalyzer) Run(context.Context, analyzers.Request) (analyzers.Result, error) {
+	return analyzers.Result{Analyzer: r.name, Required: true, Err: errors.New("exit 101")}, nil
+}
+
+func archGitRepo(t *testing.T) (dir, rev string) {
+	t.Helper()
+	dir = initRepo(t)
+	writeFile(t, dir, "internal/api/open.go", "package api\n\ntype Handle struct{}\n\nfunc Open() error {\n\treturn nil\n}\n")
+	writeFile(t, dir, "cmd/app/main.go", "package main\n\nimport \"example.com/demo/internal/api\"\n\nfunc main() {\n\tif err := api.Open(); err != nil {\n\t\treturn\n\t}\n}\n")
+	writeFile(t, dir, "cmd/app/noise.go", "package main\n\nimport \"fmt\"\n\nfunc noise() {\n\tfmt.Println(\"ready\")\n}\n")
+	gitIn(t, dir, "add", ".")
+	gitIn(t, dir, "commit", "-m", "base")
+	writeFile(t, dir, "internal/api/open.go", "package api\n\ntype Handle struct{}\n\nfunc Open() (Handle, error) {\n\treturn Handle{}, nil\n}\n")
+	gitIn(t, dir, "add", "internal/api/open.go")
+	gitIn(t, dir, "commit", "-m", "break Open")
+	return dir, "HEAD~1..HEAD"
 }

@@ -23,6 +23,10 @@ func TestReviewRejectsBothAndNeither(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "--mr") {
 		t.Fatalf("neither: %v", err)
 	}
+	ee, ok = err.(*exitError)
+	if !ok || ee.code != 2 {
+		t.Fatalf("neither exit: %v", err)
+	}
 }
 
 func TestReviewRejectsUnknownFailOn(t *testing.T) {
@@ -35,5 +39,14 @@ func TestReviewRejectsUnknownFailOn(t *testing.T) {
 	ee, ok := err.(*exitError)
 	if !ok || ee.code != 2 {
 		t.Fatalf("unknown fail-on exit: %v", err)
+	}
+}
+
+func TestReviewAcceptsMixedCaseFailOn(t *testing.T) {
+	if !knownFailOnFlag("CRITICAL") {
+		t.Fatal("CRITICAL must be accepted at the flag (normalised), not rejected as unknown")
+	}
+	if knownFailOnFlag("banana") {
+		t.Fatal("banana must stay unknown")
 	}
 }

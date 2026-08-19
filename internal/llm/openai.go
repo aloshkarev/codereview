@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"gitlab.local/tools/codereview/internal/config"
@@ -69,6 +71,9 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 	}
 	if err := ctx.Err(); err != nil {
 		return Response{}, fmt.Errorf("llm: %w", err)
+	}
+	if err := c.deadErr(); err != nil {
+		return Response{}, err
 	}
 	profile := c.resolveRole(req.Role)
 	schemaJSON := json.RawMessage(nil)
@@ -227,12 +232,22 @@ func (c *Client) postWithRetry(ctx context.Context, body []byte) (Response, int,
 		if err := ctx.Err(); err != nil {
 			return lastResp, attempt, fmt.Errorf("llm: %w", err)
 		}
+		if err := c.deadErr(); err != nil {
+			return lastResp, attempt, err
+		}
 		resp, retryable, delay, err := c.roundTrip(ctx, body)
 		lastResp = resp
 		if err == nil {
 			return resp, attempt + 1, nil
 		}
 		lastErr = err
+		if isEndpointUnreachable(err) {
+			// Dial/DNS never completed. Further attempts at this URL are
+			// the same failure, including the rest of this Complete's
+			// retry budget. HTTP 5xx/429 stay request-scoped and retry.
+			c.markEndpointDead(err)
+			return resp, attempt + 1, err
+		}
 		if !retryable || attempt == maxRetries {
 			return resp, attempt + 1, err
 		}
@@ -245,6 +260,51 @@ func (c *Client) postWithRetry(ctx context.Context, body []byte) (Response, int,
 		c.log.Info("llm retry", "attempt", attempt+2, "err", c.redact(err.Error()))
 	}
 	return lastResp, maxRetries + 1, lastErr
+}
+
+func (c *Client) deadErr() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.endpointErr == nil {
+		return nil
+	}
+	return fmt.Errorf("llm: endpoint unreachable; skipping further HTTP: %w", c.endpointErr)
+}
+
+func (c *Client) markEndpointDead(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.endpointErr != nil {
+		return
+	}
+	c.endpointErr = err
+	c.log.Info("llm endpoint unreachable; skipping further HTTP", "err", c.redact(err.Error()))
+}
+
+// isEndpointUnreachable is true when no TCP connection was established.
+// Evidence: *net.OpError with Op "dial", *net.DNSError, or ECONNREFUSED /
+// EHOSTUNREACH / ENETUNREACH / ENETDOWN. HTTP status errors, 429, 5xx,
+// and read/write timeouts after connect are request-specific and stay
+// retryable. Caller cancel is not this.
+func isEndpointUnreachable(err error) bool {
+	if err == nil {
+		return false
+	}
+	var dns *net.DNSError
+	if errors.As(err, &dns) {
+		return true
+	}
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.ENETDOWN) {
+		return true
+	}
+	return false
 }
 
 func (c *Client) roundTrip(ctx context.Context, body []byte) (Response, bool, time.Duration, error) {
@@ -263,7 +323,7 @@ func (c *Client) roundTrip(ctx context.Context, body []byte) (Response, bool, ti
 		if ctx.Err() != nil {
 			return Response{}, false, 0, fmt.Errorf("llm: %w", ctx.Err())
 		}
-		return Response{}, true, 0, &TransportError{Err: fmt.Errorf("%s", c.redact(err.Error()))}
+		return Response{}, true, 0, &TransportError{Err: err}
 	}
 	// Body is consumed below; Close error is not actionable after a completed read.
 	defer func() { _ = httpResp.Body.Close() }()
@@ -273,7 +333,8 @@ func (c *Client) roundTrip(ctx context.Context, body []byte) (Response, bool, ti
 		if ctx.Err() != nil {
 			return Response{}, false, 0, fmt.Errorf("llm: %w", ctx.Err())
 		}
-		return Response{}, true, 0, &TransportError{Err: fmt.Errorf("%s", c.redact(err.Error()))}
+		// Body read failed after a connection: request-scoped, not a dead endpoint.
+		return Response{}, true, 0, &TransportError{Err: err}
 	}
 	if len(raw) > maxResponseBody {
 		// Remainder must be drained so HTTP/1.1 can reuse the connection.

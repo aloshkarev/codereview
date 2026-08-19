@@ -251,3 +251,19 @@ func doctorDump(res DoctorResult) string {
 	}
 	return b.String()
 }
+
+func TestDoctorClippyProbesClippyNotCargo(t *testing.T) {
+	cfg := testCFG(t)
+	cfg.Analyzers = []config.Analyzer{{
+		Name:     "clippy",
+		Command:  "cargo",
+		Args:     []string{"clippy", "--message-format=json"},
+		Format:   "clippy-json",
+		Optional: true,
+	}}
+	res := Doctor(context.Background(), cfg, discardLog())
+	c := checkByName(res, "analyzer:clippy")
+	if strings.Contains(c.Detail, "present at") && !strings.Contains(c.Detail, "clippy") {
+		t.Fatalf("clippy doctor must not treat cargo as clippy: %+v", c)
+	}
+}

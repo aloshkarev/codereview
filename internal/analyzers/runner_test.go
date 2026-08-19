@@ -41,9 +41,13 @@ func okFake(name string) fakeAnalyzer {
 	}
 }
 
+func goReq() Request {
+	return Request{Files: []string{"a.go"}, Languages: []model.Language{model.LangGo}}
+}
+
 func TestRunnerReturnsSortedResultsForEveryAnalyzer(t *testing.T) {
 	r := NewRunner([]Analyzer{okFake("zebra"), okFake("alpha"), okFake("mid")}, 4, testLog())
-	results := r.Run(context.Background(), Request{})
+	results := r.Run(context.Background(), goReq())
 	if len(results) != 3 {
 		t.Fatalf("len = %d, want 3", len(results))
 	}
@@ -73,7 +77,7 @@ func TestRunnerKeepsErrorResultsAndDoesNotFailTheRun(t *testing.T) {
 		},
 	}
 	r := NewRunner([]Analyzer{okFake("ok"), bad}, 2, testLog())
-	results := r.Run(context.Background(), Request{})
+	results := r.Run(context.Background(), goReq())
 	if len(results) != 2 {
 		t.Fatalf("len = %d, want 2", len(results))
 	}
@@ -100,7 +104,7 @@ func TestRunnerCancelsAnalyzerPastDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	results := r.Run(ctx, Request{})
+	results := r.Run(ctx, goReq())
 	elapsed := time.Since(start)
 	if elapsed > 400*time.Millisecond {
 		t.Fatalf("Run took %s, want a small multiple of the 50ms deadline", elapsed)
@@ -138,7 +142,7 @@ func TestRunnerRespectsConcurrencyLimit(t *testing.T) {
 	r := NewRunner([]Analyzer{
 		makeSlow("a"), makeSlow("b"), makeSlow("c"), makeSlow("d"),
 	}, 2, testLog())
-	r.Run(context.Background(), Request{})
+	r.Run(context.Background(), goReq())
 	if got := maxFlight.Load(); got != 2 {
 		t.Fatalf("max in-flight = %d, want 2", got)
 	}
@@ -152,7 +156,7 @@ func TestRunnerRecoversPanickingAnalyzer(t *testing.T) {
 		},
 	}
 	r := NewRunner([]Analyzer{boom, okFake("ok")}, 2, testLog())
-	results := r.Run(context.Background(), Request{})
+	results := r.Run(context.Background(), goReq())
 	if len(results) != 2 {
 		t.Fatalf("len = %d, want 2", len(results))
 	}
@@ -190,7 +194,7 @@ func TestRunnerSkipsUnsupportedLanguages(t *testing.T) {
 		},
 	}
 	r := NewRunner([]Analyzer{clippy, govet}, 2, testLog())
-	results := r.Run(context.Background(), Request{Languages: []model.Language{model.LangGo}})
+	results := r.Run(context.Background(), Request{Files: []string{"a.go"}, Languages: []model.Language{model.LangGo}})
 	if len(results) != 2 {
 		t.Fatalf("len = %d, want 2", len(results))
 	}
@@ -219,7 +223,7 @@ func TestRunnerConcurrencyLessThanOneDoesNotDeadlock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	done := make(chan []Result, 1)
-	go func() { done <- r.Run(ctx, Request{}) }()
+	go func() { done <- r.Run(ctx, goReq()) }()
 	select {
 	case results := <-done:
 		if len(results) != 1 || results[0].Analyzer != "a" {
@@ -227,5 +231,43 @@ func TestRunnerConcurrencyLessThanOneDoesNotDeadlock(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("Run deadlocked with concurrency=0")
+	}
+}
+
+func TestRunnerSkipsEmptyLanguages(t *testing.T) {
+	clippy := fakeAnalyzer{
+		name:  "clippy",
+		langs: []model.Language{model.LangRust},
+		run: func(context.Context, Request) (Result, error) {
+			t.Error("clippy.Run must not run when the request has no languages")
+			return Result{Analyzer: "clippy"}, nil
+		},
+	}
+	r := NewRunner([]Analyzer{clippy, okFake("unrestricted")}, 2, testLog())
+	results := r.Run(context.Background(), Request{Files: []string{"README.md"}})
+	if len(results) != 2 {
+		t.Fatalf("len = %d, want 2", len(results))
+	}
+	for _, res := range results {
+		if !res.Skipped {
+			t.Errorf("%s: Skipped = false, want true", res.Analyzer)
+		}
+		if res.SkipReason != "no matching language" {
+			t.Errorf("%s: SkipReason = %q, want no matching language", res.Analyzer, res.SkipReason)
+		}
+		if res.Err != nil {
+			t.Errorf("%s: Err = %v", res.Analyzer, res.Err)
+		}
+	}
+}
+
+func TestRunnerSkipsEmptyFiles(t *testing.T) {
+	r := NewRunner([]Analyzer{okFake("govet")}, 1, testLog())
+	results := r.Run(context.Background(), Request{Languages: []model.Language{model.LangGo}})
+	if len(results) != 1 {
+		t.Fatalf("len = %d, want 1", len(results))
+	}
+	if !results[0].Skipped || results[0].SkipReason != "no files" {
+		t.Errorf("result = %+v, want skipped no files", results[0])
 	}
 }

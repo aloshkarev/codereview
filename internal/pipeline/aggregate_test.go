@@ -419,6 +419,19 @@ func TestAggregateSummaryLLMFailureUsesMarkedFallback(t *testing.T) {
 	}
 }
 
+func TestAggregateSetsGeneratedAt(t *testing.T) {
+	review := aggregateReview()
+	st := allFailState()
+	before := time.Now().UTC().Add(-time.Second)
+	rep := runAggregate(t, nil, review, st)
+	if rep.GeneratedAt.IsZero() {
+		t.Fatal("aggregate left GeneratedAt zero")
+	}
+	if rep.GeneratedAt.Before(before) {
+		t.Errorf("GeneratedAt = %v, want >= %v", rep.GeneratedAt, before)
+	}
+}
+
 func TestAggregateDegradedUpstreamReachesReportAndEveryRenderer(t *testing.T) {
 	review := aggregateReview()
 	st := allFailState()
@@ -453,9 +466,7 @@ func TestAggregateDegradedUpstreamReachesReportAndEveryRenderer(t *testing.T) {
 		t.Errorf("code climate missing honesty issue:\n%s", cc)
 	}
 
-	sastRep := *rep
-	sastRep.GeneratedAt = time.Date(2026, 8, 18, 12, 0, 0, 0, time.UTC)
-	sast, err := report.SAST(&sastRep, "15.2.1")
+	sast, err := report.SAST(rep, "15.2.1")
 	if err != nil {
 		t.Fatalf("SAST: %v", err)
 	}
@@ -838,9 +849,7 @@ func renderAllArtifacts(t *testing.T, rep *report.Report) (md string, cc, sast, 
 	if err != nil {
 		t.Fatalf("CodeClimate: %v", err)
 	}
-	sastRep := *rep
-	sastRep.GeneratedAt = time.Date(2026, 8, 18, 12, 0, 0, 0, time.UTC)
-	sast, err = report.SAST(&sastRep, "15.2.1")
+	sast, err = report.SAST(rep, "15.2.1")
 	if err != nil {
 		t.Fatalf("SAST: %v", err)
 	}

@@ -583,11 +583,8 @@ func (c *Config) LLMAPIKey(getenv func(string) string) string {
 }
 
 func (c *Config) Validate() error {
-	if c.GitLab.URL == "" {
-		return fmt.Errorf("gitlab.url: must not be empty")
-	}
-	if !absoluteHTTPURL(c.GitLab.URL) {
-		return fmt.Errorf("gitlab.url: must be an absolute http or https URL")
+	if err := c.validateGitLabURL(); err != nil {
+		return err
 	}
 	if c.LLM.BaseURL == "" {
 		return fmt.Errorf("llm.base_url: must not be empty")
@@ -670,6 +667,28 @@ func (c *Config) Validate() error {
 		return err
 	}
 	return nil
+}
+
+// validateGitLabURL accepts an empty URL so a local `--diff` run does not
+// need a GitLab instance. A non-empty value must still be an absolute
+// http(s) URL. `--mr` calls RequireGitLabURL.
+func (c *Config) validateGitLabURL() error {
+	if c.GitLab.URL == "" {
+		return nil
+	}
+	if !absoluteHTTPURL(c.GitLab.URL) {
+		return fmt.Errorf("gitlab.url: must be an absolute http or https URL")
+	}
+	return nil
+}
+
+// RequireGitLabURL is the `--mr` / publish check. Validate does not
+// require gitlab.url because a local `--diff` run never reads it.
+func (c *Config) RequireGitLabURL() error {
+	if c.GitLab.URL == "" {
+		return fmt.Errorf("gitlab.url: must not be empty")
+	}
+	return c.validateGitLabURL()
 }
 
 func (c *Config) validateStore() error {

@@ -33,11 +33,11 @@ func (r *Runner) Run(ctx context.Context, req Request) []Result {
 	sem := make(chan struct{}, r.concurrency)
 	var wg sync.WaitGroup
 	for i, a := range r.analyzers {
-		if !supportsAny(a, req.Languages) {
+		if reason, skip := skipLanguage(a, req); skip {
 			results[i] = Result{
 				Analyzer:   a.Name(),
 				Skipped:    true,
-				SkipReason: "unsupported language",
+				SkipReason: reason,
 			}
 			r.log.Debug("analyzer skipped", "analyzer", a.Name(), "reason", results[i].SkipReason)
 			continue
@@ -57,10 +57,25 @@ func (r *Runner) Run(ctx context.Context, req Request) []Result {
 	return results
 }
 
-func supportsAny(a Analyzer, langs []model.Language) bool {
-	if len(langs) == 0 {
-		return true
+// skipLanguage reports why an analyzer must not run. An empty request
+// language list is "no matching language", not "unrestricted": that is
+// how an empty diff (and a diff of only unknown extensions) used to
+// invoke every linter. An analyzer whose own language list is empty is
+// unrestricted and still runs when the request names at least one language.
+func skipLanguage(a Analyzer, req Request) (reason string, skip bool) {
+	if len(req.Files) == 0 {
+		return "no files", true
 	}
+	if len(req.Languages) == 0 {
+		return "no matching language", true
+	}
+	if supportsAny(a, req.Languages) {
+		return "", false
+	}
+	return "unsupported language", true
+}
+
+func supportsAny(a Analyzer, langs []model.Language) bool {
 	for _, lang := range langs {
 		if a.Supports(lang) {
 			return true

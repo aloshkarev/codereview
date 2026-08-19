@@ -3,6 +3,9 @@
 # environment variables that hold the GitLab token and LLM API key.
 
 gitlab:
+  # Required for `crev review --mr` and publish. A local `crev review --diff`
+  # does not call GitLab and may omit url (Validate still rejects a non-empty
+  # value that is not an absolute http or https URL).
   url: http://gitlab.local/
   token_env: CREV_GITLAB_TOKEN
   project: group/project
@@ -54,6 +57,12 @@ llm:
 
 # {{.Files}} is expanded by the analyzer runner into one argument per
 # changed file. Analyzers are optional: a missing binary is a skip, not a failure.
+#
+# languages: which changed-file languages this analyzer runs on. An empty
+# list on the analyzer means it is not restricted (any named language).
+# An empty language list on the run (empty diff, or only unknown
+# extensions) skips every analyzer with reason "no matching language";
+# it does not mean "run clippy on Python".
 analyzers:
   - name: clang-tidy
     command: clang-tidy
@@ -83,6 +92,7 @@ analyzers:
     env: []
     work_dir: ""
   - name: clippy
+    # Doctor probes clippy-driver or `cargo clippy -V`, not merely cargo.
     command: cargo
     args: ["clippy", "--message-format=json"]
     languages: ["rust"]

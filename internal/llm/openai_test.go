@@ -7,11 +7,13 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1161,5 +1163,88 @@ func TestFailedHTTPDoesNotIncrementUnknownCalls(t *testing.T) {
 	}
 	if sum.CompletionsByTier[TierExtract] != 0 {
 		t.Errorf("CompletionsByTier[extract] = %d, want 0 on failed call", sum.CompletionsByTier[TierExtract])
+	}
+}
+
+type dialRefuseTransport struct {
+	n atomic.Int32
+}
+
+func (d *dialRefuseTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	d.n.Add(1)
+	return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+}
+
+func TestUnreachableEndpointStopsFurtherHTTP(t *testing.T) {
+	cfg := testLLMConfig("http://127.0.0.1:1/v1")
+	cfg.StructuredOutput = config.StructuredOutputNone
+	cfg.MaxRetries = 2
+	rt := &dialRefuseTransport{}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	c, err := NewOpenAIWithHTTP(cfg, "", log, &http.Client{Transport: rt})
+	if err != nil {
+		t.Fatalf("NewOpenAIWithHTTP: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	c.sleep = func(context.Context, time.Duration) error { return nil }
+
+	_, err = c.Complete(context.Background(), Request{Role: "review", User: "u"})
+	if err == nil {
+		t.Fatal("first Complete: want dial error")
+	}
+	if !isEndpointUnreachable(err) {
+		t.Fatalf("first error not unreachable: %v", err)
+	}
+	if got := rt.n.Load(); got != 1 {
+		t.Fatalf("dials after first Complete = %d, want 1 (no retry budget on a dead endpoint)", got)
+	}
+
+	_, err = c.Complete(context.Background(), Request{Role: "review", User: "u"})
+	if err == nil {
+		t.Fatal("second Complete: want dead-endpoint error")
+	}
+	if !strings.Contains(err.Error(), "skipping further HTTP") {
+		t.Errorf("second error = %v, want skipping further HTTP", err)
+	}
+	if got := rt.n.Load(); got != 1 {
+		t.Fatalf("dials after second Complete = %d, want 1", got)
+	}
+}
+
+func TestHTTP500DoesNotMarkEndpointDead(t *testing.T) {
+	var n atomic.Int32
+	cfg := testLLMConfig("")
+	cfg.StructuredOutput = config.StructuredOutputNone
+	cfg.MaxRetries = 0
+	c, _ := newTestClient(t, cfg, "", nil, func(w http.ResponseWriter, r *http.Request) {
+		n.Add(1)
+		decodeBody(t, r)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"boom"}`))
+	})
+	_, err := c.Complete(context.Background(), Request{Role: "review", User: "u"})
+	if err == nil {
+		t.Fatal("first Complete: want 500")
+	}
+	_, err = c.Complete(context.Background(), Request{Role: "review", User: "u"})
+	if err == nil {
+		t.Fatal("second Complete: want 500")
+	}
+	if got := n.Load(); got != 2 {
+		t.Fatalf("HTTP calls = %d, want 2 (500 is request-scoped)", got)
+	}
+}
+
+func TestIsEndpointUnreachable(t *testing.T) {
+	dial := &TransportError{Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}}
+	if !isEndpointUnreachable(dial) {
+		t.Error("dial refused must be unreachable")
+	}
+	read := &TransportError{Err: &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}}
+	if isEndpointUnreachable(read) {
+		t.Error("read reset after connect must not be unreachable")
+	}
+	if isEndpointUnreachable(&HTTPError{StatusCode: 500}) {
+		t.Error("HTTP 500 must not be unreachable")
 	}
 }

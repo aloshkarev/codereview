@@ -63,6 +63,7 @@ func (a *commandAnalyzer) Supports(lang model.Language) bool {
 func (a *commandAnalyzer) Run(ctx context.Context, req Request) (res Result, err error) {
 	start := time.Now()
 	res.Analyzer = a.cfg.Name
+	res.Required = !a.cfg.Optional
 	defer func() { res.Duration = time.Since(start) }()
 
 	path, lookErr := exec.LookPath(a.cfg.Command)

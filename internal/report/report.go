@@ -72,12 +72,16 @@ type Report struct {
 	GateFailed         bool            `json:"gate_failed"`
 }
 
+// MaxSeverity is the highest finding rank. An empty or nil report returns
+// the zero Severity, whose Rank is below info, so "no findings" does not
+// meet an info gate. A report that actually contains an info finding still
+// returns info.
 func (r *Report) MaxSeverity() model.Severity {
-	max := model.SeverityInfo
-	if r == nil {
-		return max
+	if r == nil || len(r.Findings) == 0 {
+		return ""
 	}
-	for _, f := range r.Findings {
+	max := r.Findings[0].Severity
+	for _, f := range r.Findings[1:] {
 		if f.Severity.Rank() > max.Rank() {
 			max = f.Severity
 		}

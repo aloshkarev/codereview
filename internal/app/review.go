@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"gitlab.local/tools/codereview/internal/analyzers"
@@ -61,6 +62,8 @@ func Review(ctx context.Context, cfg *config.Config, opts ReviewOptions, log *sl
 	if err != nil {
 		return nil, out, err
 	}
+	// Dry-run still ingests: --mr GETs the merge request (a read).
+	// --diff uses local git and never constructs a GitLab client.
 	if cs.RepoRoot == "" {
 		cs.RepoRoot = absRoot
 	}
@@ -152,9 +155,6 @@ func Review(ctx context.Context, cfg *config.Config, opts ReviewOptions, log *sl
 		return nil, out, fmt.Errorf("review: aggregate produced no report")
 	}
 	st.Report.Stats.Duration = time.Since(start)
-	if st.Report.GeneratedAt.IsZero() {
-		st.Report.GeneratedAt = time.Now().UTC()
-	}
 
 	if dry {
 		return st.Report, out, nil
@@ -175,6 +175,9 @@ func ingest(ctx context.Context, cfg *config.Config, opts ReviewOptions, repoRoo
 	project := ResolveProject(opts.Project, cfg.GitLab.Project, os.Getenv("CI_PROJECT_PATH"))
 	if project == "" {
 		return nil, fmt.Errorf("review: project is empty (set --project, gitlab.project, or CI_PROJECT_PATH)")
+	}
+	if err := cfg.RequireGitLabURL(); err != nil {
+		return nil, fmt.Errorf("review: %w", err)
 	}
 	cl := opts.Deps.GitLab
 	if cl == nil {
@@ -211,6 +214,9 @@ func runAnalyzers(ctx context.Context, list []analyzers.Analyzer, st *pipeline.S
 		if r.Err != nil {
 			skipNames = append(skipNames, r.Analyzer)
 			st.Notes = append(st.Notes, fmt.Sprintf("analyzer %s: %v", r.Analyzer, r.Err))
+			if r.Required {
+				st.AnalyzerDegraded = true
+			}
 			continue
 		}
 		runNames = append(runNames, r.Analyzer)
@@ -312,6 +318,7 @@ func ExitCode(rep *report.Report, failOn string) int {
 	if rep == nil {
 		return 2
 	}
+	failOn = strings.ToLower(strings.TrimSpace(failOn))
 	if !knownFailOn(failOn) {
 		return 2
 	}
