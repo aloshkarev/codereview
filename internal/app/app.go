@@ -25,6 +25,10 @@ type ReviewOptions struct {
 	Format     string
 	Out        io.Writer
 	Deps       Deps
+	// RequireRepoRoot refuses the implicit "." default. Webhook jobs
+	// must pass an explicit checkout; defaulting to cwd is how a
+	// review of one project published another tree's source.
+	RequireRepoRoot bool
 }
 
 // Deps overrides production assembly. Nil fields are constructed from

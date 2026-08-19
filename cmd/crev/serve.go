@@ -48,6 +48,11 @@ func newServeCmd(flags *rootFlags) *cobra.Command {
 				return &exitError{code: 2, msg: fmt.Sprintf("server: %s is empty; refusing to start with an unauthenticated webhook", secretEnv)}
 			}
 			log := loggerFor(cfg, flags.logLevel)
+			if budget := cfg.WorstCaseReviewBudget(); cfg.Server.Timeout() < budget {
+				log.Warn("server.job_timeout is shorter than the worst-case review budget; a large merge request will fail rather than finish every pass",
+					"job_timeout", cfg.Server.Timeout().String(),
+					"worst_case_budget", budget.String())
+			}
 			runner, closer, err := newServeRunner(cfg, log)
 			if err != nil {
 				return &exitError{code: 2, msg: err.Error()}
@@ -67,7 +72,7 @@ func newServeCmd(flags *rootFlags) *cobra.Command {
 			defer func() { _ = srv.Close() }()
 			ctx, stop := interruptContext(cmd.Context())
 			defer stop()
-			log.Info("listening", "addr", cfg.Server.ListenAddr(), "workers", cfg.Server.WorkerCount())
+			log.Info("listening", "addr", cfg.Server.ListenAddr(), "workers", cfg.Server.WorkerCount(), "gitlab_project", cfg.GitLab.Project, "mapped_projects", len(cfg.Server.Projects))
 			if err := srv.Run(ctx); err != nil {
 				return &exitError{code: 1, msg: err.Error()}
 			}
@@ -106,20 +111,12 @@ func newServeRunner(cfg *config.Config, log *slog.Logger) (server.Runner, func()
 		}
 	}
 	runner := func(ctx context.Context, project string, mrIID int) error {
-		_, _, err := app.Review(ctx, cfg, app.ReviewOptions{
-			Project: project,
-			MRIID:   mrIID,
-			Deps: app.Deps{
-				Completer: completer,
-				Parser:    parser,
-				GitLab:    gl,
-				Store:     st,
-			},
+		return app.ServeReview(ctx, cfg, project, mrIID, app.Deps{
+			Completer: completer,
+			Parser:    parser,
+			GitLab:    gl,
+			Store:     st,
 		}, log)
-		if err != nil {
-			return fmt.Errorf("review %s!%d: %w", project, mrIID, err)
-		}
-		return nil
 	}
 	closer := func() {
 		if st != nil {

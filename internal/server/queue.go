@@ -36,6 +36,7 @@ func (j job) dedupKey() string {
 
 type mrSlot struct {
 	busy    bool
+	sending bool
 	pending *job
 }
 
@@ -56,30 +57,56 @@ func (s *Server) enqueue(w http.ResponseWriter, j job) {
 		}
 		s.dedup[j.dedupKey()] = now.Add(dedupWindow)
 	}
-	slot := s.slotLocked(j.key())
+	k := j.key()
+	for {
+		slot := s.slotLocked(k)
+		if !slot.sending {
+			break
+		}
+		s.enqueueWait.Wait()
+		if s.stopping {
+			s.mu.Unlock()
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	slot := s.slotLocked(k)
 	if slot.busy {
 		slot.pending = &j
 		s.mu.Unlock()
 		w.WriteHeader(200)
 		return
 	}
-	slot.busy = true
+	slot.sending = true
 	s.mu.Unlock()
 
+	queued := false
 	select {
 	case s.queue <- j:
-		w.WriteHeader(200)
+		queued = true
 	default:
-		s.mu.Lock()
-		slot = s.slotLocked(j.key())
-		slot.busy = false
-		if j.kind == jobReview && j.sha != "" {
-			delete(s.dedup, j.dedupKey())
-		}
-		s.mu.Unlock()
-		s.log.Warn("queue full", "project", j.project, "mr_iid", j.iid)
-		http.Error(w, "queue full", http.StatusServiceUnavailable)
 	}
+
+	s.mu.Lock()
+	slot = s.slotLocked(k)
+	slot.sending = false
+	if queued {
+		slot.busy = true
+		s.enqueueWait.Broadcast()
+		s.mu.Unlock()
+		w.WriteHeader(200)
+		return
+	}
+	if j.kind == jobReview && j.sha != "" {
+		delete(s.dedup, j.dedupKey())
+	}
+	if slot.pending == nil && !slot.busy {
+		delete(s.slots, k)
+	}
+	s.enqueueWait.Broadcast()
+	s.mu.Unlock()
+	s.log.Warn("queue full", "project", j.project, "mr_iid", j.iid)
+	http.Error(w, "queue full", http.StatusServiceUnavailable)
 }
 
 func (s *Server) slotLocked(k mrKey) *mrSlot {
@@ -89,6 +116,12 @@ func (s *Server) slotLocked(k mrKey) *mrSlot {
 		s.slots[k] = st
 	}
 	return st
+}
+
+func (s *Server) slotCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.slots)
 }
 
 func (s *Server) expireDedupLocked(now time.Time) {
@@ -113,7 +146,7 @@ func (s *Server) drainPending(k mrKey) {
 		st, ok := s.slots[k]
 		if !ok || st.pending == nil {
 			if ok {
-				st.busy = false
+				delete(s.slots, k)
 			}
 			s.mu.Unlock()
 			return

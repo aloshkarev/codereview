@@ -116,8 +116,47 @@ WHERE closed = 1 AND closed_at IS NOT NULL AND closed_at < ?
 }
 
 func (s *Store) PruneExpired(ctx context.Context) (int, error) {
-	if s.pruneAge <= 0 {
-		return 0, nil
+	n := 0
+	if s.pruneAge > 0 {
+		closed, err := s.PruneOlderThan(ctx, time.Now().Add(-s.pruneAge))
+		if err != nil {
+			return n, err
+		}
+		n += closed
 	}
-	return s.PruneOlderThan(ctx, time.Now().Add(-s.pruneAge))
+	if s.pruneOpenAge > 0 {
+		stale, err := s.PruneStaleOpen(ctx, time.Now().Add(-s.pruneOpenAge))
+		if err != nil {
+			return n, err
+		}
+		n += stale
+	}
+	return n, nil
+}
+
+// PruneStaleOpen deletes open merge requests whose last_seen_at is older
+// than cutoff. That bounds growth when close/merge never arrives. Rows
+// with a claimed finding are kept: an in-flight DecideAndClaim still
+// needs them. A later webhook MarkOpen's and the next prune sees a
+// fresh last_seen_at.
+func (s *Store) PruneStaleOpen(ctx context.Context, cutoff time.Time) (int, error) {
+	res, err := s.db.ExecContext(ctx, `
+DELETE FROM merge_requests
+WHERE closed = 0
+  AND last_seen_at < ?
+  AND NOT EXISTS (
+    SELECT 1 FROM published_findings
+    WHERE published_findings.project_path = merge_requests.project_path
+      AND published_findings.mr_iid = merge_requests.mr_iid
+      AND published_findings.status = 'claimed'
+  )
+`, cutoff.Unix())
+	if err != nil {
+		return 0, fmt.Errorf("store: prune stale open: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("store: prune stale open rows: %w", err)
+	}
+	return int(n), nil
 }

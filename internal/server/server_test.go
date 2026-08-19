@@ -110,6 +110,49 @@ func TestCloseMarksMergeRequestClosed(t *testing.T) {
 	t.Fatal("close did not mark the merge request closed")
 }
 
+func TestMergeMarksMergeRequestClosed(t *testing.T) {
+	appCfg := tempStoreConfig(t)
+	st := openSameStore(t, appCfg.Store.Path)
+	seedPublished(t, st, "g/p", 9)
+
+	rec := &jobRecorder{}
+	t.Setenv("CREV_WEBHOOK_SECRET", testSecret)
+	s, err := New(Config{
+		Addr:           "127.0.0.1:0",
+		SecretTokenEnv: "CREV_WEBHOOK_SECRET",
+		Workers:        1,
+		QueueSize:      4,
+		ShutdownGrace:  2 * time.Second,
+		JobTimeout:     5 * time.Second,
+	}, appCfg, rec.run, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	resp := postWebhook(s.Handler(), testSecret, mrPayload("merge", "g/p", 9, "sha-merge"))
+	if resp.Code != 200 {
+		t.Fatalf("status = %d", resp.Code)
+	}
+	waitNoJobs(t, rec)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if mustClosed(t, st, "g/p", 9) {
+			rows, err := st.PublishedFor(context.Background(), "g/p", 9)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 {
+				t.Fatalf("merge pruned an MR still inside max_age: %d rows", len(rows))
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("merge did not mark the merge request closed")
+}
+
 func TestPruneExpiredNeverDeletesOpenMergeRequest(t *testing.T) {
 	appCfg := tempStoreConfig(t)
 	age := config.Duration(time.Second)
@@ -292,6 +335,11 @@ func TestNewRejectsNonPositiveWorkersAndQueue(t *testing.T) {
 	if _, err := New(cfg, disabledStore(t), nopRunner, testLogger()); err == nil {
 		t.Fatal("bad addr accepted")
 	}
+	cfg = base
+	cfg.JobTimeout = 0
+	if _, err := New(cfg, disabledStore(t), nopRunner, testLogger()); err == nil {
+		t.Fatal("job timeout 0 accepted")
+	}
 }
 
 func nopRunner(context.Context, string, int) error { return nil }
@@ -325,3 +373,64 @@ func TestReopenClearsClosedFlag(t *testing.T) {
 		t.Fatal("reopen left the merge request marked closed")
 	}
 }
+
+func TestShutdownWaitsForInFlightStoreOp(t *testing.T) {
+	appCfg := tempStoreConfig(t)
+	started := make(chan struct{})
+	var srv *Server
+	var opErr error
+	runner := func(ctx context.Context, project string, iid int) error {
+		close(started)
+		time.Sleep(300 * time.Millisecond)
+		if srv == nil || srv.store == nil {
+			opErr = errStoreClosedUnderJob
+			return opErr
+		}
+		// Background: the job ctx is cancelled after grace; the probe is
+		// whether the store handle is still open.
+		opErr = srv.store.MarkOpen(context.Background(), project, iid)
+		return opErr
+	}
+	t.Setenv("CREV_WEBHOOK_SECRET", testSecret)
+	s, err := New(Config{
+		Addr:           "127.0.0.1:0",
+		SecretTokenEnv: "CREV_WEBHOOK_SECRET",
+		Workers:        1,
+		QueueSize:      2,
+		ShutdownGrace:  40 * time.Millisecond,
+		JobTimeout:     2 * time.Second,
+	}, appCfg, runner, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv = s
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- s.Run(ctx) }()
+	if postWebhook(s.Handler(), testSecret, mrPayload("open", "g/p", 11, "sha-shut")).Code != 200 {
+		t.Fatal("enqueue failed")
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("job never started")
+	}
+	cancel()
+	select {
+	case <-errCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not return")
+	}
+	if opErr != nil {
+		t.Fatalf("in-flight store op after grace: %v", opErr)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+var errStoreClosedUnderJob = errString("server store closed under in-flight job")
+
+type errString string
+
+func (e errString) Error() string { return string(e) }

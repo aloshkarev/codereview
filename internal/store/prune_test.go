@@ -162,3 +162,69 @@ func TestClosedUnknownMergeRequest(t *testing.T) {
 		t.Fatal("expected error for unknown merge request")
 	}
 }
+
+func TestPruneStaleOpenDeletesAbandonedOpenMergeRequest(t *testing.T) {
+	st := openTemp(t)
+	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(a, "stale/p", 1, "h")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "stale/p"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.PruneStaleOpen(ctx(), time.Unix(100, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("pruned = %d, want 1", n)
+	}
+	rows, err := st.PublishedFor(ctx(), "stale/p", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("stale open rows remain: %d", len(rows))
+	}
+}
+
+func TestPruneStaleOpenKeepsRecentOpenAndClaimed(t *testing.T) {
+	st := openTemp(t)
+	recent := finding("r", "a.go", "x", 1, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(recent, "recent/p", 1, "h")); err != nil {
+		t.Fatal(err)
+	}
+	claimed := finding("r", "b.go", "y", 2, model.SeverityInfo)
+	if _, err := st.DecideAndClaim(ctx(), DecideInput{
+		ProjectPath: "claimed/p",
+		MRIID:       2,
+		HeadSHA:     "h",
+		Findings:    []model.Finding{claimed},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "claimed/p"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.PruneStaleOpen(ctx(), time.Unix(100, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("pruned = %d, want 0 (recent last_seen and claimed rows)", n)
+	}
+	recentRows, err := st.PublishedFor(ctx(), "recent/p", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recentRows) != 1 {
+		t.Fatal("recent open MR was pruned")
+	}
+	claimedRows, err := st.PublishedFor(ctx(), "claimed/p", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claimedRows) != 1 || claimedRows[0].Status != StatusClaimed {
+		t.Fatalf("claimed in-flight row was pruned: %+v", claimedRows)
+	}
+}

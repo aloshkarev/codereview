@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -19,7 +20,12 @@ const maxProjectPath = 255
 const dedupWindow = 2 * time.Minute
 
 func tokenEqual(got, want []byte) bool {
-	return subtle.ConstantTimeCompare(got, want) == 1
+	// Hash both sides so ConstantTimeCompare always runs on equal-length
+	// digests. A length mismatch in subtle.ConstantTimeCompare returns
+	// immediately and would otherwise leak the secret's length.
+	gotSum := sha256.Sum256(got)
+	wantSum := sha256.Sum256(want)
+	return subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) == 1
 }
 
 type webhookEvent struct {
@@ -28,12 +34,33 @@ type webhookEvent struct {
 		PathWithNamespace string `json:"path_with_namespace"`
 	} `json:"project"`
 	ObjectAttributes struct {
-		IID        int    `json:"iid"`
-		Action     string `json:"action"`
+		IID        onceInt `json:"iid"`
+		Action     string  `json:"action"`
 		LastCommit struct {
 			ID string `json:"id"`
 		} `json:"last_commit"`
 	} `json:"object_attributes"`
+}
+
+// onceInt rejects duplicate JSON keys. encoding/json keeps the last
+// occurrence; a hostile {"iid":0,"iid":7} would otherwise skip the
+// non-positive iid check.
+type onceInt struct {
+	v   int
+	set bool
+}
+
+func (o *onceInt) UnmarshalJSON(b []byte) error {
+	if o.set {
+		return fmt.Errorf("duplicate iid")
+	}
+	var v int
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	o.v = v
+	o.set = true
+	return nil
 }
 
 func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
@@ -68,7 +95,7 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	project := ev.Project.PathWithNamespace
-	iid := ev.ObjectAttributes.IID
+	iid := ev.ObjectAttributes.IID.v
 	if !validProjectPath(project) || iid <= 0 {
 		http.Error(w, "invalid merge request", http.StatusBadRequest)
 		return

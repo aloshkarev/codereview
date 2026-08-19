@@ -64,6 +64,7 @@ type Server struct {
 	closeErr  error
 
 	pruneStopped bool
+	enqueueWait  *sync.Cond
 }
 
 func New(cfg Config, appCfg *config.Config, runner Runner, log *slog.Logger) (*Server, error) {
@@ -99,20 +100,10 @@ func New(cfg Config, appCfg *config.Config, runner Runner, log *slog.Logger) (*S
 		pruneStop:  make(chan struct{}),
 		pruneDone:  make(chan struct{}),
 	}
+	s.enqueueWait = sync.NewCond(&s.mu)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.healthz)
 	mux.HandleFunc("/webhook", s.handleWebhook)
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method == http.MethodPost {
-			s.handleWebhook(w, r)
-			return
-		}
-		http.NotFound(w, r)
-	})
 	s.handler = mux
 
 	if appCfg != nil && appCfg.Store.EnabledStore() {
@@ -211,6 +202,9 @@ func (s *Server) closeResources(grace time.Duration) error {
 func (s *Server) drain(grace time.Duration) error {
 	s.mu.Lock()
 	s.stopping = true
+	if s.enqueueWait != nil {
+		s.enqueueWait.Broadcast()
+	}
 	s.mu.Unlock()
 	if s.httpSrv != nil {
 		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -232,12 +226,9 @@ func (s *Server) drain(grace time.Duration) error {
 	case <-done:
 		return nil
 	case <-time.After(grace):
-		s.log.Error("shutdown grace period exceeded; abandoning in-flight jobs")
+		s.log.Error("shutdown grace period exceeded; waiting for in-flight jobs after cancelling their context")
 		s.cancelJobs()
-		select {
-		case <-done:
-		case <-time.After(time.Second):
-		}
+		<-done
 		return nil
 	}
 }

@@ -48,6 +48,9 @@ func Review(ctx context.Context, cfg *config.Config, opts ReviewOptions, log *sl
 	}
 
 	start := time.Now()
+	if opts.RequireRepoRoot && strings.TrimSpace(opts.RepoRoot) == "" {
+		return nil, out, fmt.Errorf("review: repo root is required")
+	}
 	repoRoot := opts.RepoRoot
 	if repoRoot == "" {
 		repoRoot = "."

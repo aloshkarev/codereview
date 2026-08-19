@@ -43,6 +43,13 @@ func TestLoadOmitsServerPointersUsesDefaults(t *testing.T) {
 	if cfg.Server.Timeout() != DefaultServerJobTimeout {
 		t.Errorf("Timeout() = %s", cfg.Server.Timeout())
 	}
+	if len(cfg.Server.Projects) != 0 {
+		t.Errorf("omitted projects = %v, want empty", cfg.Server.Projects)
+	}
+	budget := cfg.WorstCaseReviewBudget()
+	if budget <= DefaultServerJobTimeout {
+		t.Errorf("WorstCaseReviewBudget() = %s, want greater than default job timeout %s", budget, DefaultServerJobTimeout)
+	}
 }
 
 func TestLoadServerPointersPreserveExplicitValues(t *testing.T) {
@@ -102,6 +109,37 @@ func TestLoadServerExplicitZeroRejected(t *testing.T) {
 				t.Errorf("error %q does not contain %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestLoadServerProjects(t *testing.T) {
+	path := writeConfig(t, minimalYAML+`
+server:
+  projects:
+    group/demo: /srv/crev/demo
+    group/other: /srv/crev/other
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.Projects["group/demo"] != "/srv/crev/demo" || cfg.Server.Projects["group/other"] != "/srv/crev/other" {
+		t.Errorf("projects = %v", cfg.Server.Projects)
+	}
+}
+
+func TestLoadServerProjectsEmptyPathRejected(t *testing.T) {
+	path := writeConfig(t, minimalYAML+`
+server:
+  projects:
+    group/demo: ""
+`)
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected validation error")
+	}
+	if !strings.Contains(err.Error(), "server.projects") {
+		t.Errorf("error %q does not name server.projects", err)
 	}
 }
 

@@ -331,11 +331,19 @@ publish:
     sast_schema_version: "15.2.1"
 
 # Persistence for publish idempotency (T18). The store decides post/update/skip
-# /resolve; T19 talks to GitLab. Pruning is never automatic on open — call
-# PruneExpired / PruneClosed. Open MRs are never pruned.
+# /resolve; T19 talks to GitLab. PruneExpired runs from crev serve (close/merge
+# and an hourly ticker), never from Open. Closed rows age out after max_age.
+# Open rows with last_seen_at older than max_open_age age out too, except
+# in-flight claimed findings.
 # omitted enabled is true; explicit false skips opening the database.
 # omitted busy_timeout is 5s; explicit 0s is rejected.
 # omitted prune.max_age is 720h (30 days after MarkClosed); explicit 0s is rejected.
+# omitted prune.max_open_age is 720h after last_seen_at for merge requests
+# that were never marked closed (missed close/merge, or an MR that stays
+# open). That is what bounds growth: every row is closed+aged, stale-open,
+# claimed (in-flight, skipped), or recently active. A still-open MR with
+# no webhook for max_open_age may be deleted; a later review of that MR
+# can re-post comments. In-flight claimed rows are never deleted.
 # path must be non-empty when enabled. CREV_STORE_PATH overrides path.
 store:
   enabled: true
@@ -343,6 +351,7 @@ store:
   busy_timeout: 5s
   prune:
     max_age: 720h
+    max_open_age: 720h
 
 # Webhook listener (`crev serve`). The secret is never stored here:
 # secret_token_env names the environment variable. An empty value is a
@@ -350,6 +359,21 @@ store:
 # 2 / 32; explicit 0 is rejected. omitted shutdown_grace is 60s; omitted
 # job_timeout is 10m; explicit 0s is rejected. ReadHeaderTimeout is set
 # in process and is not configurable here.
+#
+# job_timeout is a hang-kill, not a promise that every pass finishes.
+# Default triage.max_passes 80 at executor concurrency 2 and pass_timeout
+# 90s is about an hour of review work plus architecture and verify.
+# A large merge request against the 10m default fails with
+# context deadline exceeded and publishes nothing (not a truncated
+# review marked complete). Raise server.job_timeout for large MRs.
+# Startup logs a warning when job_timeout is below that budget.
+#
+# projects maps GitLab path_with_namespace to a local checkout. A webhook
+# for a project that is not in this map is refused: crev serve never
+# reviews against some other working tree. The single-project case
+# (process started inside the checkout named by gitlab.project) needs
+# no entry; that project resolves to ".". Unmapped projects log
+# "review refused" and post a note on the merge request.
 server:
   addr: ":8080"
   secret_token_env: CREV_WEBHOOK_SECRET
@@ -357,6 +381,8 @@ server:
   queue_size: 32
   shutdown_grace: 60s
   job_timeout: 10m
+  # projects:
+  #   group/other: /srv/crev/other
 
 log:
   level: info

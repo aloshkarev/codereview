@@ -30,6 +30,12 @@ func TestLoadOmitsStorePointersUsesDefaults(t *testing.T) {
 	if cfg.Store.PruneAge() != DefaultStorePruneMaxAge {
 		t.Errorf("PruneAge() = %s, want %s", cfg.Store.PruneAge(), DefaultStorePruneMaxAge)
 	}
+	if cfg.Store.Prune.MaxOpenAge != nil {
+		t.Errorf("omitted prune.max_open_age = %v, want nil", *cfg.Store.Prune.MaxOpenAge)
+	}
+	if cfg.Store.PruneOpenAge() != DefaultStorePruneMaxOpenAge {
+		t.Errorf("PruneOpenAge() = %s, want %s", cfg.Store.PruneOpenAge(), DefaultStorePruneMaxOpenAge)
+	}
 	if cfg.Store.Path != ".crev/state.db" {
 		t.Errorf("path default = %q", cfg.Store.Path)
 	}
@@ -62,6 +68,36 @@ store:
 	}
 	if !cfg.Store.EnabledStore() || cfg.Store.BusyWait() != 8*time.Second || cfg.Store.PruneAge() != 48*time.Hour {
 		t.Errorf("accessors enabled=%v wait=%s age=%s", cfg.Store.EnabledStore(), cfg.Store.BusyWait(), cfg.Store.PruneAge())
+	}
+}
+
+func TestLoadStoreMaxOpenAgePreservedAndZeroRejected(t *testing.T) {
+	path := writeConfig(t, minimalYAML+`
+store:
+  prune:
+    max_open_age: 24h
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Store.Prune.MaxOpenAge == nil || time.Duration(*cfg.Store.Prune.MaxOpenAge) != 24*time.Hour {
+		t.Errorf("max_open_age = %v, want 24h", cfg.Store.Prune.MaxOpenAge)
+	}
+	if cfg.Store.PruneOpenAge() != 24*time.Hour {
+		t.Errorf("PruneOpenAge() = %s", cfg.Store.PruneOpenAge())
+	}
+	path = writeConfig(t, minimalYAML+`
+store:
+  prune:
+    max_open_age: 0s
+`)
+	_, err = Load(path)
+	if err == nil {
+		t.Fatal("expected validation error for prune.max_open_age: 0s")
+	}
+	if !strings.Contains(err.Error(), "max_open_age") {
+		t.Errorf("error %q does not name max_open_age", err)
 	}
 }
 

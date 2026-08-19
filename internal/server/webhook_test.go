@@ -233,18 +233,39 @@ func TestTokenCompareIsConstantTimeOverRawBytes(t *testing.T) {
 	if tokenEqual([]byte("ab"), []byte("abc")) {
 		t.Fatal("length mismatch must not match")
 	}
+	if tokenEqual(nil, []byte(testSecret)) {
+		t.Fatal("nil token must not match")
+	}
 	src, err := os.ReadFile("webhook.go")
 	if err != nil {
 		t.Fatalf("read webhook.go: %v", err)
 	}
 	text := string(src)
 	if !strings.Contains(text, "subtle.ConstantTimeCompare") {
-		t.Fatal("token comparison must use crypto/subtle.ConstantTimeCompare over raw bytes")
+		t.Fatal("token comparison must use crypto/subtle.ConstantTimeCompare")
+	}
+	if !strings.Contains(text, "sha256.Sum256") {
+		t.Fatal("token comparison must hash both sides so the compare is on equal-length digests")
 	}
 	if strings.Contains(text, "got == want") || strings.Contains(text, "token == secret") {
 		t.Fatal("token comparison must not use naive ==")
 	}
 	_ = subtle.ConstantTimeCompare
+}
+
+func TestWrongLengthTokenReturns401AndEnqueuesNothing(t *testing.T) {
+	rec := &jobRecorder{}
+	s := newTestServer(t, rec, 1, 8)
+	h := s.Handler()
+	prefix := testSecret[:len(testSecret)-1]
+	suffix := testSecret + "x"
+	for _, tok := range []string{prefix, suffix} {
+		resp := postWebhook(h, tok, mrPayload("open", "g/p", 1, "sha-len"))
+		if resp.Code != http.StatusUnauthorized {
+			t.Fatalf("token %q: status = %d, want 401", tok, resp.Code)
+		}
+	}
+	waitNoJobs(t, rec)
 }
 
 func TestNonJSONBodyReturns400(t *testing.T) {
@@ -464,4 +485,32 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.n.Add(int64(n))
 	return n, err
+}
+
+func TestPostRootIsNotAWebhook(t *testing.T) {
+	rec := &jobRecorder{}
+	s := newTestServer(t, rec, 1, 4)
+	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(mrPayload("open", "g/p", 1, "sha-root")))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Gitlab-Token", testSecret)
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("POST / status = %d, want 404", rr.Code)
+	}
+	waitNoJobs(t, rec)
+}
+
+func TestDuplicateIIDKeysRejected(t *testing.T) {
+	rec := &jobRecorder{}
+	s := newTestServer(t, rec, 1, 4)
+	body := []byte(`{"object_kind":"merge_request","project":{"path_with_namespace":"g/p"},"object_attributes":{"iid":0,"iid":7,"action":"open","last_commit":{"id":"deadbeef"}}}`)
+	resp := postWebhook(s.Handler(), testSecret, body)
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", resp.Code)
+	}
+	if strings.Contains(resp.Body.String(), "deadbeef") || strings.Contains(resp.Body.String(), "iid") {
+		t.Fatalf("response echoed payload: %s", resp.Body.String())
+	}
+	waitNoJobs(t, rec)
 }

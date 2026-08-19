@@ -46,9 +46,10 @@ var (
 )
 
 type Store struct {
-	db       *sql.DB
-	path     string
-	pruneAge time.Duration
+	db           *sql.DB
+	path         string
+	pruneAge     time.Duration
+	pruneOpenAge time.Duration
 }
 
 type Run struct {
@@ -126,7 +127,7 @@ func OpenConfig(cfg config.Store) (*Store, error) {
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, path: path, pruneAge: cfg.PruneAge()}
+	s := &Store{db: db, path: path, pruneAge: cfg.PruneAge(), pruneOpenAge: cfg.PruneOpenAge()}
 	if err := s.Ping(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err

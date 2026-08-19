@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -232,7 +233,19 @@ func TestGracePeriodExceededIsReported(t *testing.T) {
 }
 
 func TestGoroutineCountReturnsToBaseline(t *testing.T) {
-	runner := func(context.Context, string, int) error { return nil }
+	var done atomic.Int64
+	runner := func(ctx context.Context, project string, iid int) error {
+		defer done.Add(1)
+		if iid%7 == 0 {
+			panic("boom")
+		}
+		if iid%5 == 0 {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		time.Sleep(5 * time.Millisecond)
+		return nil
+	}
 	t.Setenv("CREV_WEBHOOK_SECRET", testSecret)
 	s, err := New(Config{
 		Addr:           "127.0.0.1:0",
@@ -240,7 +253,7 @@ func TestGoroutineCountReturnsToBaseline(t *testing.T) {
 		Workers:        2,
 		QueueSize:      64,
 		ShutdownGrace:  2 * time.Second,
-		JobTimeout:     5 * time.Second,
+		JobTimeout:     80 * time.Millisecond,
 	}, disabledStore(t), runner, testLogger())
 	if err != nil {
 		t.Fatal(err)
@@ -248,13 +261,19 @@ func TestGoroutineCountReturnsToBaseline(t *testing.T) {
 	t.Cleanup(func() { _ = s.Close() })
 
 	h := s.Handler()
-	// Warm workers, then snapshot.
 	if postWebhook(h, testSecret, mrPayload("open", "g/p", 1, "warm")).Code != 200 {
 		t.Fatal("warm enqueue")
 	}
-	time.Sleep(100 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && done.Load() < 1 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if done.Load() < 1 {
+		t.Fatal("warm job never finished")
+	}
 	runtime.GC()
-	baseline := runtime.NumGoroutine()
+	baselineG := runtime.NumGoroutine()
+	baselineFD := openFDCount(t)
 
 	const n = 40
 	for i := 0; i < n; i++ {
@@ -263,15 +282,49 @@ func TestGoroutineCountReturnsToBaseline(t *testing.T) {
 			t.Fatalf("job %d status = %d", i, resp.Code)
 		}
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	for i := 0; i < 40; i++ {
+		resp := postWebhook(h, "wrong-token", mrPayload("open", "g/p", 1, "sha-401"))
+		if resp.Code != 401 {
+			t.Fatalf("401 status = %d", resp.Code)
+		}
+	}
+	deadline = time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if done.Load() >= int64(1+n) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if done.Load() < int64(1+n) {
+		t.Fatalf("finished %d jobs, want %d", done.Load(), 1+n)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	var gotG, gotFD int
 	for time.Now().Before(deadline) {
 		runtime.GC()
-		if runtime.NumGoroutine() <= baseline+2 {
+		gotG = runtime.NumGoroutine()
+		gotFD = openFDCount(t)
+		if gotG <= baselineG && gotFD <= baselineFD {
+			t.Logf("after %d jobs+panics+timeouts+401s goroutines %d→%d fds %d→%d slots=%d",
+				n, baselineG, gotG, baselineFD, gotFD, s.slotCount())
+			if s.slotCount() != 0 {
+				t.Fatalf("coalesce slots still held: %d", s.slotCount())
+			}
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatalf("goroutines after %d jobs: %d, baseline %d", n, runtime.NumGoroutine(), baseline)
+	t.Fatalf("after %d jobs goroutines %d (baseline %d) fds %d (baseline %d) slots %d",
+		n, gotG, baselineG, gotFD, baselineFD, s.slotCount())
+}
+
+func openFDCount(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("/proc/self/fd: %v", err)
+	}
+	return len(entries)
 }
 
 func TestSameMergeRequestCoalescesWhileInFlight(t *testing.T) {
@@ -363,4 +416,132 @@ func (l *logBuf) contains(sub string) bool {
 
 func (l *logBuf) logger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(l, &slog.HandlerOptions{Level: slog.LevelInfo}))
+}
+
+func TestCoalescingSlotsAreEvicted(t *testing.T) {
+	var done atomic.Int64
+	runner := func(context.Context, string, int) error {
+		done.Add(1)
+		return nil
+	}
+	t.Setenv("CREV_WEBHOOK_SECRET", testSecret)
+	s, err := New(Config{
+		Addr:           "127.0.0.1:0",
+		SecretTokenEnv: "CREV_WEBHOOK_SECRET",
+		Workers:        4,
+		QueueSize:      128,
+		ShutdownGrace:  2 * time.Second,
+		JobTimeout:     5 * time.Second,
+	}, disabledStore(t), runner, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	h := s.Handler()
+	const n = 80
+	for i := 1; i <= n; i++ {
+		resp := postWebhook(h, testSecret, mrPayload("open", "g/p", i, fmt.Sprintf("sha-slot-%d", i)))
+		if resp.Code != 200 {
+			t.Fatalf("job %d status = %d", i, resp.Code)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && done.Load() < n {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if done.Load() < n {
+		t.Fatalf("finished %d, want %d", done.Load(), n)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if s.slotCount() == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("slots = %d after %d distinct merge requests, want 0", s.slotCount(), n)
+}
+
+func TestFullQueueDoesNotOrphanPendingFollowUp(t *testing.T) {
+	block := make(chan struct{})
+	var ran sync.Map
+	runner := func(ctx context.Context, project string, iid int) error {
+		ran.Store(iid, true)
+		if iid == 1 {
+			select {
+			case <-block:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+	t.Setenv("CREV_WEBHOOK_SECRET", testSecret)
+	s, err := New(Config{
+		Addr:           "127.0.0.1:0",
+		SecretTokenEnv: "CREV_WEBHOOK_SECRET",
+		Workers:        1,
+		QueueSize:      1,
+		ShutdownGrace:  2 * time.Second,
+		JobTimeout:     5 * time.Second,
+	}, disabledStore(t), runner, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	h := s.Handler()
+	if postWebhook(h, testSecret, mrPayload("open", "g/p", 1, "sha-block")).Code != 200 {
+		t.Fatal("blocker")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := ran.Load(1); ok {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if postWebhook(h, testSecret, mrPayload("open", "g/p", 2, "sha-queued")).Code != 200 {
+		t.Fatal("fill queue")
+	}
+
+	codes := make(chan int, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			resp := postWebhook(h, testSecret, mrPayload("open", "g/p", 99, fmt.Sprintf("sha-a-%d", i)))
+			codes <- resp.Code
+		}(i)
+	}
+	wg.Wait()
+	close(codes)
+	for code := range codes {
+		if code != 503 {
+			t.Fatalf("follow-up while full queue status = %d, want 503 (must not 200 a job that will be forgotten)", code)
+		}
+	}
+	if _, ok := ran.Load(99); ok {
+		t.Fatal("MR 99 ran despite both events returning 503")
+	}
+	close(block)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := ran.Load(2); ok {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	resp := postWebhook(h, testSecret, mrPayload("open", "g/p", 99, "sha-a-retry"))
+	if resp.Code != 200 {
+		t.Fatalf("retry after drain status = %d", resp.Code)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := ran.Load(99); ok {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("MR 99 never ran after the queue drained")
 }

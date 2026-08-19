@@ -175,6 +175,7 @@ const (
 	DefaultArchitecturePassTimeout  = 90 * time.Second
 	DefaultStoreBusyTimeout         = 5 * time.Second
 	DefaultStorePruneMaxAge         = 720 * time.Hour
+	DefaultStorePruneMaxOpenAge     = 720 * time.Hour
 	DefaultServerAddr               = ":8080"
 	DefaultServerSecretEnv          = "CREV_WEBHOOK_SECRET"
 	DefaultServerWorkers            = 2
@@ -411,7 +412,8 @@ type Store struct {
 }
 
 type PruneConfig struct {
-	MaxAge *Duration `yaml:"max_age"`
+	MaxAge     *Duration `yaml:"max_age"`
+	MaxOpenAge *Duration `yaml:"max_open_age"`
 }
 
 func (s Store) EnabledStore() bool {
@@ -435,6 +437,13 @@ func (s Store) PruneAge() time.Duration {
 	return time.Duration(*s.Prune.MaxAge)
 }
 
+func (s Store) PruneOpenAge() time.Duration {
+	if s.Prune.MaxOpenAge == nil {
+		return DefaultStorePruneMaxOpenAge
+	}
+	return time.Duration(*s.Prune.MaxOpenAge)
+}
+
 // Server is the T21 overlay for `crev serve`. Pointers preserve omitted vs
 // explicit zero (Task 10): workers: 0, queue_size: 0, shutdown_grace: 0s
 // and job_timeout: 0s are rejected. Omitted values use the DefaultServer*
@@ -447,6 +456,10 @@ type Server struct {
 	QueueSize      *int      `yaml:"queue_size"`
 	ShutdownGrace  *Duration `yaml:"shutdown_grace"`
 	JobTimeout     *Duration `yaml:"job_timeout"`
+	// Projects maps a GitLab path_with_namespace to a local checkout.
+	// A webhook for a project that is neither in this map nor equal to
+	// gitlab.project is refused; it is never reviewed against cwd.
+	Projects map[string]string `yaml:"projects"`
 }
 
 func (s Server) ListenAddr() string {
@@ -489,6 +502,27 @@ func (s Server) Timeout() time.Duration {
 		return DefaultServerJobTimeout
 	}
 	return time.Duration(*s.JobTimeout)
+}
+
+// WorstCaseReviewBudget is the hang-kill ceiling implied by triage pass
+// cap, executor concurrency and the architecture/verify timeouts. A
+// server.job_timeout below this will abort a pathological merge request
+// rather than let every pass finish. It is a hang-kill, not a promise
+// that every review completes.
+func (c *Config) WorstCaseReviewBudget() time.Duration {
+	if c == nil {
+		return 0
+	}
+	passes := c.Review.Triage.PassCap()
+	conc := c.Review.Executor.Concurrency()
+	if conc < 1 {
+		conc = 1
+	}
+	waves := passes / conc
+	if passes%conc != 0 {
+		waves++
+	}
+	return time.Duration(waves)*c.Review.Executor.Timeout() + c.Review.Architecture.Timeout() + c.Review.Verify.Timeout()
 }
 
 type Log struct {
@@ -768,6 +802,9 @@ func (c *Config) validateStore() error {
 	if c.Store.Prune.MaxAge != nil && *c.Store.Prune.MaxAge <= 0 {
 		return fmt.Errorf("store.prune.max_age: must be positive")
 	}
+	if c.Store.Prune.MaxOpenAge != nil && *c.Store.Prune.MaxOpenAge <= 0 {
+		return fmt.Errorf("store.prune.max_open_age: must be positive")
+	}
 	return nil
 }
 
@@ -788,6 +825,17 @@ func (c *Config) validateServer() error {
 	}
 	if c.Server.JobTimeout != nil && *c.Server.JobTimeout <= 0 {
 		return fmt.Errorf("server.job_timeout: must be positive")
+	}
+	for project, root := range c.Server.Projects {
+		if strings.TrimSpace(project) == "" {
+			return fmt.Errorf("server.projects: empty project path")
+		}
+		if strings.Contains(project, "..") || strings.Contains(project, "://") || strings.Contains(project, `\`) {
+			return fmt.Errorf("server.projects: invalid project path %q", project)
+		}
+		if strings.TrimSpace(root) == "" {
+			return fmt.Errorf("server.projects[%s]: checkout path must not be empty", project)
+		}
 	}
 	return nil
 }
