@@ -125,6 +125,7 @@ func New(cfg Config, appCfg *config.Config, runner Runner, log *slog.Logger) (*S
 			return nil, fmt.Errorf("server store: %w", err)
 		}
 		s.store = st
+		s.store.SetLogger(log)
 	}
 	s.workers.Add(cfg.Workers)
 	for i := 0; i < cfg.Workers; i++ {

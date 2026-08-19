@@ -1,8 +1,10 @@
 package store
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -194,6 +196,8 @@ VALUES ('p', 1, 1, 1, 1, 1)
 		t.Fatalf("Open v2 tombstone: %v", err)
 	}
 	defer func() { _ = st.Close() }()
+	var logBuf bytes.Buffer
+	st.SetLogger(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
 	decs, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: []model.Finding{a}})
 	if err != nil {
@@ -201,6 +205,65 @@ VALUES ('p', 1, 1, 1, 1, 1)
 	}
 	if len(decs) != 1 || decs[0].Action != ActionReconcile || !decs[0].RecoverOnly {
 		t.Fatalf("legacy v2 tombstone = %v recoverOnly=%v, want recover-only (fingerprints were dropped without a list)", actionsOf(decs), len(decs) == 1 && decs[0].RecoverOnly)
+	}
+	got := logBuf.String()
+	if !strings.Contains(got, "legacy tombstone") || !strings.Contains(got, "p") {
+		t.Fatalf("legacy recover-only must be logged: %q", got)
+	}
+
+	later := finding("r2", "b.go", "after-retire", 2, model.SeverityMinor)
+	second, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h3", Findings: []model.Finding{a, later}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotAct := map[string]Decision{}
+	for _, d := range second {
+		gotAct[d.Finding.Fingerprint] = d
+	}
+	if d := gotAct[later.Fingerprint]; d.Action != ActionPost || d.RecoverOnly {
+		t.Fatalf("after first legacy reconcile, new fingerprint = %v recoverOnly=%v, want post (fail-safe retired)", d.Action, d.RecoverOnly)
+	}
+	if d := gotAct[a.Fingerprint]; d.Action != ActionReconcile || !d.RecoverOnly {
+		t.Fatalf("fingerprint seen under legacy recover-only = %v recoverOnly=%v, want recover-only (no blind post)", d.Action, d.RecoverOnly)
+	}
+}
+
+func TestOpenV2TombstoneMarkOpenPostsNewFinding(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v2-reopen.db")
+	writeSchemaVersionDB(t, path, 2)
+	db, err := sql.Open("sqlite", fileDSN(path, time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+INSERT INTO merge_requests (project_path, mr_iid, last_seen_at, closed, closed_at, findings_pruned)
+VALUES ('p', 1, 1, 1, 1, 1)
+`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open v2 tombstone: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	st.SetLogger(slog.New(slog.DiscardHandler))
+	if err := st.MarkOpen(ctx(), "p", 1); err != nil {
+		t.Fatal(err)
+	}
+	if mergeRequestFindingsPruned(t, st, "p", 1) {
+		t.Fatal("MarkOpen must clear findings_pruned on a legacy tombstone")
+	}
+	fresh := finding("r", "a.go", "after-reopen", 1, model.SeverityInfo)
+	decs, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h2", Findings: []model.Finding{fresh}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 1 || decs[0].Action != ActionPost || decs[0].RecoverOnly {
+		t.Fatalf("reopened legacy tombstone = %v recoverOnly=%v, want post (RecoverOnly-all retired on MarkOpen)", actionsOf(decs), len(decs) == 1 && decs[0].RecoverOnly)
 	}
 }
 

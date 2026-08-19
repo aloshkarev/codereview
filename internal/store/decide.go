@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"sort"
 	"time"
@@ -72,7 +73,10 @@ const (
 	// of a claimed row still searches and resolves. Dismissed and resolved
 	// rows survive prune and never take this path. A fingerprint that was
 	// never published on this merge request is ActionPost even when
-	// findings_pruned=1.
+	// findings_pruned=1, once a v3 fingerprint list is present. A pre-v3
+	// tombstone with no list is RecoverOnly for every missing fingerprint
+	// until MarkOpen (episode flag cleared) or one DecideAndClaim records
+	// the fingerprints it saw.
 	//
 	// This is the only action that recovers a comment posted then
 	// unconfirmed when the store has no ids. A dedicated action would be
@@ -101,7 +105,10 @@ type DecideInput struct {
 // dropped), not a crash claim. The bit is re-read from tombstone_fingerprints
 // (or a legacy findings_pruned row whose fingerprint list was never recorded)
 // on every Decide / DecideAndClaim, including a claimed-row retry after a
-// crash. T19 must not treat a missing marker as post: that is how a
+// crash. A pre-v3 tombstone stays RecoverOnly-all until MarkOpen or until
+// one DecideAndClaim records the fingerprints it applied RecoverOnly to;
+// later unknown fingerprints then post. T19 must not treat a missing marker
+// as post: that is how a
 // human-deleted discussion would be duplicated.
 type Decision struct {
 	Action      Action
@@ -149,7 +156,9 @@ func (s *Store) decide(ctx context.Context, in DecideInput, claim bool) ([]Decis
 		if err != nil {
 			return nil, err
 		}
-		return planDecisions(in, stored, ts), nil
+		decs := planDecisions(in, stored, ts)
+		s.warnLegacyTombstone(in, ts, decs)
+		return decs, nil
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -174,6 +183,7 @@ ORDER BY fingerprint
 		return nil, fmt.Errorf("store: decide load: %w", err)
 	}
 	decs := planDecisions(in, stored, ts)
+	s.warnLegacyTombstone(in, ts, decs)
 	for i, d := range decs {
 		if !claimNeeded(d) {
 			continue
@@ -202,10 +212,64 @@ INSERT INTO published_findings (
 			}
 		}
 	}
+	if ts.legacyAll() {
+		if err := recordLegacyTombstoneFingerprints(ctx, tx, in.ProjectPath, in.MRIID, decs); err != nil {
+			return nil, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("store: decide commit: %w", err)
 	}
 	return decs, nil
+}
+
+func (s *Store) warnLegacyTombstone(in DecideInput, ts tombstoneState, decs []Decision) {
+	if !ts.legacyAll() {
+		return
+	}
+	s.logger().Warn("legacy tombstone without fingerprint list; unknown fingerprints stay recover-only until this merge request is reopened or this DecideAndClaim records the fingerprints it saw",
+		"project", in.ProjectPath, "mr_iid", in.MRIID, "recover_only", countRecoverOnly(decs))
+}
+
+func countRecoverOnly(decs []Decision) int {
+	n := 0
+	for _, d := range decs {
+		if d.RecoverOnly {
+			n++
+		}
+	}
+	return n
+}
+
+func recordLegacyTombstoneFingerprints(ctx context.Context, tx *sql.Tx, project string, iid int, decs []Decision) error {
+	n := 0
+	for _, d := range decs {
+		if !d.RecoverOnly {
+			continue
+		}
+		fp := d.Finding.Fingerprint
+		if fp == "" {
+			fp = d.Previous.Fingerprint
+		}
+		if fp == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT OR IGNORE INTO tombstone_fingerprints (project_path, mr_iid, fingerprint)
+VALUES (?, ?, ?)`, project, iid, fp); err != nil {
+			return fmt.Errorf("store: record legacy tombstone fingerprint: %w", err)
+		}
+		n++
+	}
+	if n == 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE merge_requests SET pruned_fingerprints_recorded = 1 WHERE project_path = ? AND mr_iid = ?
+`, project, iid); err != nil {
+		return fmt.Errorf("store: record legacy tombstone list: %w", err)
+	}
+	return nil
 }
 
 func claimNeeded(d Decision) bool {

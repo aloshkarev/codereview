@@ -1587,6 +1587,104 @@ func TestPublishNewFindingOnTombstonePostedOnce(t *testing.T) {
 	}
 }
 
+func TestPublishNewFindingOnTombstonePostedOnceAfterClaimCrash(t *testing.T) {
+	cap, st, path, p := publishWithLiveDiscussions(t)
+	old := namedFinding("fp-old-crash", 12)
+	if _, err := p.Publish(context.Background(), baseReport(old)); err != nil {
+		t.Fatal(err)
+	}
+	tombstoneClosedAged(t, st, path, "group/proj", 7)
+	fresh := namedFinding("fp-new-crash", 20)
+	in := store.DecideInput{
+		ProjectPath: "group/proj",
+		MRIID:       7,
+		HeadSHA:     baseReport(fresh).Refs.HeadSHA,
+		Findings:    []model.Finding{fresh},
+	}
+	decs, err := st.DecideAndClaim(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 1 || decs[0].Action != store.ActionPost {
+		t.Fatalf("claim new tombstone finding = %v, want post", decs[0].Action)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("reopen after crash: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	p2 := newPublisher(t, muxOK(cap, liveDiscussionHandler(t, new(sync.Mutex), new([]map[string]any), nil)), st2, onPublish(t))
+	if _, err := p2.Publish(context.Background(), baseReport(fresh)); err != nil {
+		t.Fatal(err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 2 {
+		t.Fatalf("claim-crash of new tombstone finding POSTs=%d, want 2 (old + one new); %v", cap.count(http.MethodPost, "/discussions"), cap.methods())
+	}
+	if _, err := p2.Publish(context.Background(), baseReport(fresh)); err != nil {
+		t.Fatal(err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 2 {
+		t.Fatalf("republish after claim-crash duplicated: POSTs=%d %v", cap.count(http.MethodPost, "/discussions"), cap.methods())
+	}
+}
+
+func TestPublishReopenedAbandonedMergeRequestTombstonesSecondLife(t *testing.T) {
+	cap, st, path, p := publishWithLiveDiscussions(t)
+	first := namedFinding("fp-life-1", 12)
+	if _, err := p.Publish(context.Background(), baseReport(first)); err != nil {
+		t.Fatal(err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 1 {
+		t.Fatalf("first-life POSTs = %d, want 1", cap.count(http.MethodPost, "/discussions"))
+	}
+	tombstoneClosedAged(t, st, path, "group/proj", 7)
+	if err := st.MarkOpen(context.Background(), "group/proj", 7); err != nil {
+		t.Fatal(err)
+	}
+	second := namedFinding("fp-life-2", 20)
+	if _, err := p.Publish(context.Background(), baseReport(second)); err != nil {
+		t.Fatal(err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 2 {
+		t.Fatalf("second-life POSTs = %d, want 2; %v", cap.count(http.MethodPost, "/discussions"), cap.methods())
+	}
+	rows, err := st.PublishedFor(context.Background(), "group/proj", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	published := 0
+	for _, r := range rows {
+		if r.Status == store.StatusPublished {
+			published++
+		}
+	}
+	if published != 1 {
+		t.Fatalf("after reopen publish, published rows = %d, want 1 (second-life only)", published)
+	}
+	tombstoneClosedAged(t, st, path, "group/proj", 7)
+	rows, err = st.PublishedFor(context.Background(), "group/proj", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.Status == store.StatusPublished {
+			t.Fatalf("stranded second-life published row after second tombstone: %+v", r)
+		}
+	}
+	if cap.count(http.MethodPost, "/discussions") != 2 {
+		t.Fatalf("second tombstone re-posted: POSTs=%d %v", cap.count(http.MethodPost, "/discussions"), cap.methods())
+	}
+	if _, err := p.Publish(context.Background(), baseReport(second)); err != nil {
+		t.Fatal(err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 2 {
+		t.Fatalf("republish after second tombstone duplicated: POSTs=%d %v", cap.count(http.MethodPost, "/discussions"), cap.methods())
+	}
+}
+
 func TestPublishResolvedDiscussionNotReopenedUnlessRegression(t *testing.T) {
 	cap := &captured{}
 	path := filepath.Join(t.TempDir(), "state.db")

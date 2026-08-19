@@ -404,7 +404,48 @@ Backlog fix 3: complete (see .superpowers/sdd/backlog-fix-3-report.md)
   at 30s; stale loop stops on ctx.Err(). Dismissed/resolved never expire;
   growth is live published rows plus leftover human-decision rows plus
   fingerprint triples (53 MR / 20 findings / 192 fps / 0 runs). Twelve-push
-  still 4 POSTs / 33 HTTP. v2 databases migrate and open.
+  still 4 POSTs / 33 HTTP. v2 databases migrate and open. The sticky
+  findings_pruned / silent lookup / silent legacy-tombstone holes are
+  closed in fix 4 (the growth paragraph omitted second-life published
+  rows after reopen).
+
+Backlog fix 4: complete (see .superpowers/sdd/backlog-fix-4-report.md)
+  findings_pruned is an episode flag: MarkOpen clears it; a reopened then
+  re-abandoned MR tombstones second-life published rows. Legacy pre-v3
+  RecoverOnly-all is Warn-logged and retired on MarkOpen or after one
+  DecideAndClaim records the fingerprints it saw. Lookup 401/404 is
+  Warn-logged (token redacted); a fully failing tick Warns that stale-open
+  rows are not converging. crev cannot bound that growth without pruning
+  unverified state. PruneClosed no longer records an empty legacy list.
+  Closed-aged tombstones run before the stale-open GitLab loop. New-finding
+  claim-crash on a tombstone posts once. Twelve-push 4/33. Growth 53/20/192/0.
+
+## Project status
+
+All twenty-two plan tasks and the four backlog fix rounds are complete.
+The no-duplicate and no-override-a-human invariants hold on the sequences
+probed (claim, crash, restart, concurrent decide). Schema v3 migrates
+atomically; an older binary refuses a newer schema.
+
+Residual limitations an operator must know:
+
+- Dismissed, resolved, and stuck claimed finding rows, and the
+  `merge_requests` tombstone row, never expire.
+- Stale-open published rows whose GitLab lookup never returns 200
+  `closed`/`merged` stay until a close webhook or a restored token;
+  crev will not prune unverified state. Doctor `store.stale_open` and
+  prune Warns make that visible.
+- Pre-v3 leftover tombstones RecoverOnly-all until reopen or one
+  recorded DecideAndClaim. Reopen of a legacy tombstone may re-post a
+  first-life finding (no fingerprint list). Doctor
+  `store.legacy_tombstones` names them.
+- Default prune ages remain 720h. Serve still uses two SQLite handles.
+- `job_timeout` default 10m is below the worst-case pass budget.
+
+What remains before this runs against a real merge request: a live
+GitLab 15.7+ project, a token that can read MR state and post
+discussions, and (for `crev serve`) a mapped checkout. No further store
+invariant work is outstanding from this review.
 
 
 

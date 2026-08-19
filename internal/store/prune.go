@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -28,6 +29,12 @@ type staleOpenMR struct {
 	MRIID       int
 }
 
+// MarkOpen records that the merge request is open again. It clears closed
+// and findings_pruned so a later closed-and-aged prune can tombstone
+// second-life published rows. tombstone_fingerprints and
+// pruned_fingerprints_recorded stay: first-life identities remain
+// RecoverOnly. A pre-v3 tombstone with no list logs a Warn; RecoverOnly-all
+// ends because findings_pruned is cleared.
 func (s *Store) MarkOpen(ctx context.Context, projectPath string, mrIID int) error {
 	now := time.Now().Unix()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -38,14 +45,25 @@ func (s *Store) MarkOpen(ctx context.Context, projectPath string, mrIID int) err
 	if err := s.ensureMR(ctx, tx, projectPath, mrIID, now); err != nil {
 		return err
 	}
+	var pruned, recorded int
+	err = tx.QueryRowContext(ctx, `
+SELECT findings_pruned, pruned_fingerprints_recorded FROM merge_requests WHERE project_path = ? AND mr_iid = ?
+`, projectPath, mrIID).Scan(&pruned, &recorded)
+	if err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("store: mark open tombstone state: %w", err)
+	}
 	_, err = tx.ExecContext(ctx, `
-UPDATE merge_requests SET closed = 0, closed_at = NULL WHERE project_path = ? AND mr_iid = ?
+UPDATE merge_requests SET closed = 0, closed_at = NULL, findings_pruned = 0 WHERE project_path = ? AND mr_iid = ?
 `, projectPath, mrIID)
 	if err != nil {
 		return fmt.Errorf("store: mark open: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: mark open commit: %w", err)
+	}
+	if pruned != 0 && recorded == 0 {
+		s.logger().Warn("reopened merge request has a pre-v3 tombstone with no fingerprint list; new findings will post, and previously published findings may be posted again",
+			"project", projectPath, "mr_iid", mrIID)
 	}
 	return nil
 }
@@ -138,14 +156,18 @@ func (s *Store) PruneOlderThan(ctx context.Context, cutoff time.Time) (int, erro
 
 // tombstoneMergeRequest drops published rows (the bulk of closed-MR growth)
 // and runs, and sets findings_pruned=1, but keeps the merge_requests row
-// forever. Before deleting published rows it records their fingerprints so
-// a later DecideAndClaim can tell a tombstone identity (RecoverOnly, miss
-// must not post) from a never-published finding (ActionPost) and from a
-// crash claim. Dismissed, resolved, and claimed rows stay and never expire:
-// those statuses cannot be recovered from GitLab after a human deleted or
-// closed a thread, and there is no store-visible state in which they are
-// genuinely dead. pred is a WHERE fragment on merge_requests; args bind to
-// that fragment and are reused for the child-table deletes.
+// forever. findings_pruned is an episode flag: MarkOpen clears it so a
+// reopened merge request can be tombstoned again. tombstone_fingerprints
+// and pruned_fingerprints_recorded stay. Before deleting published rows it
+// records their fingerprints so a later DecideAndClaim can tell a tombstone
+// identity (RecoverOnly, miss must not post) from a never-published finding
+// (ActionPost) and from a crash claim. A pre-v3 tombstone with no list
+// keeps pruned_fingerprints_recorded=0 unless this copy produced at least
+// one fingerprint. Dismissed, resolved, and claimed rows stay and never
+// expire: those statuses cannot be recovered from GitLab after a human
+// deleted or closed a thread, and there is no store-visible state in which
+// they are genuinely dead. pred is a WHERE fragment on merge_requests; args
+// bind to that fragment and are reused for the child-table deletes.
 func tombstoneMergeRequest(ctx context.Context, tx *sql.Tx, pred string, args ...any) (int, error) {
 	in := `(project_path, mr_iid) IN (SELECT project_path, mr_iid FROM merge_requests WHERE ` + pred + `)`
 	if _, err := tx.ExecContext(ctx, `
@@ -164,7 +186,18 @@ DELETE FROM runs WHERE `+in, args...); err != nil {
 		return 0, fmt.Errorf("store: tombstone runs: %w", err)
 	}
 	res, err := tx.ExecContext(ctx, `
-UPDATE merge_requests SET findings_pruned = 1, pruned_fingerprints_recorded = 1 WHERE `+pred, args...)
+UPDATE merge_requests SET findings_pruned = 1,
+	pruned_fingerprints_recorded = CASE
+		WHEN pruned_fingerprints_recorded = 1 THEN 1
+		WHEN findings_pruned = 0 THEN 1
+		WHEN EXISTS (
+			SELECT 1 FROM tombstone_fingerprints t
+			WHERE t.project_path = merge_requests.project_path
+			  AND t.mr_iid = merge_requests.mr_iid
+		) THEN 1
+		ELSE 0
+	END
+WHERE `+pred, args...)
 	if err != nil {
 		return 0, fmt.Errorf("store: tombstone merge request: %w", err)
 	}
@@ -184,19 +217,19 @@ func (s *Store) PruneExpired(ctx context.Context) (int, error) {
 // merge requests are still tombstoned.
 func (s *Store) PruneExpiredVerified(ctx context.Context, lookup MRStateLookup) (int, error) {
 	n := 0
-	if s.pruneOpenAge > 0 {
-		stale, err := s.PruneStaleOpenVerified(ctx, time.Now().Add(-s.pruneOpenAge), lookup)
-		if err != nil {
-			return n, err
-		}
-		n += stale
-	}
 	if s.pruneAge > 0 {
 		closed, err := s.PruneOlderThan(ctx, time.Now().Add(-s.pruneAge))
 		if err != nil {
 			return n, err
 		}
 		n += closed
+	}
+	if s.pruneOpenAge > 0 {
+		stale, err := s.PruneStaleOpenVerified(ctx, time.Now().Add(-s.pruneOpenAge), lookup)
+		if err != nil {
+			return n, err
+		}
+		n += stale
 	}
 	return n, nil
 }
@@ -234,6 +267,7 @@ func (s *Store) PruneStaleOpenVerified(ctx context.Context, cutoff time.Time, lo
 		return 0, err
 	}
 	n := 0
+	skipped := 0
 	for _, mr := range stale {
 		if err := ctx.Err(); err != nil {
 			return n, fmt.Errorf("store: prune stale open: %w", err)
@@ -243,6 +277,9 @@ func (s *Store) PruneStaleOpenVerified(ctx context.Context, cutoff time.Time, lo
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return n, fmt.Errorf("store: prune stale open: %w", ctxErr)
 			}
+			s.logger().Warn("prune stale-open lookup failed; keeping published rows",
+				"project", mr.ProjectPath, "mr_iid", mr.MRIID, "err", redactErrForLog(err))
+			skipped++
 			continue
 		}
 		switch state {
@@ -252,6 +289,13 @@ func (s *Store) PruneStaleOpenVerified(ctx context.Context, cutoff time.Time, lo
 			}
 			n++
 		}
+	}
+	if skipped > 0 && skipped == len(stale) && n == 0 {
+		s.logger().Warn("prune stale-open: every lookup failed; stale-open published rows are not converging; they stay until GitLab returns 200 closed/merged or a close webhook arrives — crev cannot bound that growth without pruning unverified state",
+			"skipped", skipped)
+	} else if skipped > 0 {
+		s.logger().Warn("prune stale-open skipped lookups; kept published rows",
+			"skipped", skipped, "marked_closed", n, "stale", len(stale))
 	}
 	return n, nil
 }
@@ -291,6 +335,10 @@ func (t tombstoneState) recoverOnly(fp string) bool {
 	return t.pruned
 }
 
+func (t tombstoneState) legacyAll() bool {
+	return t.pruned && !t.fpsKnown
+}
+
 func (s *Store) loadTombstoneState(ctx context.Context, q querier, project string, iid int) (tombstoneState, error) {
 	var pruned, recorded int
 	err := q.QueryRowContext(ctx, `
@@ -324,4 +372,35 @@ SELECT fingerprint FROM tombstone_fingerprints WHERE project_path = ? AND mr_iid
 		return tombstoneState{}, fmt.Errorf("store: tombstone fingerprints rows: %w", err)
 	}
 	return ts, nil
+}
+
+func redactErrForLog(err error) string {
+	if err == nil {
+		return ""
+	}
+	return redactSecretsForLog(err.Error())
+}
+
+func redactSecretsForLog(s string) string {
+	for _, prefix := range []string{"glpat-", "gloas-", "gldt-", "glptt-"} {
+		start := 0
+		for {
+			rel := strings.Index(s[start:], prefix)
+			if rel < 0 {
+				break
+			}
+			i := start + rel
+			j := i + len(prefix)
+			for j < len(s) {
+				c := s[j]
+				if c == ' ' || c == '"' || c == '\'' || c == ',' || c == ';' || c == '\n' || c == '\t' {
+					break
+				}
+				j++
+			}
+			s = s[:i] + prefix + "[redacted]" + s[j:]
+			start = i + len(prefix) + len("[redacted]")
+		}
+	}
+	return s
 }

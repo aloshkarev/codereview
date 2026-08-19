@@ -268,8 +268,17 @@ SAST `scan.status` is always `success` (GitLab's enum). Honesty goes in
 | `enabled` | `true` | `false` skips opening the database. |
 | `path` | `.crev/state.db` | Required non-empty when enabled. Overridden by `CREV_STORE_PATH`. |
 | `busy_timeout` | `5s` | Must be positive if set. |
-| `prune.max_age` | `720h` | Closed merge requests after `MarkClosed`. Published finding rows are dropped; their fingerprints are kept in `tombstone_fingerprints`; dismissed, resolved, and stuck claimed rows stay forever (they never expire — there is no store-visible state in which those human decisions are dead). The merge-request row is kept as a tombstone so comments cannot be duplicated later. Must be positive if set. |
-| `prune.max_open_age` | `720h` | Open merge requests with `last_seen_at` older than this are checked against GitLab. Closed or merged on HTTP 200 are marked closed and then follow `max_age`. Still-open ones keep their finding rows. Unreachable, unauthenticated, or 404 GitLab keeps the rows (404 is not closed). In-flight `claimed` findings are never deleted. Close-triggered prune is capped at 30s, same as the hourly ticker. |
+| `prune.max_age` | `720h` | Closed merge requests after `MarkClosed`. Published finding rows are dropped; their fingerprints are kept in `tombstone_fingerprints`; dismissed, resolved, and stuck claimed rows stay forever (they never expire — there is no store-visible state in which those human decisions are dead). `findings_pruned` is an episode flag: a later `MarkOpen` (reopen webhook) clears it so a re-abandoned merge request can be tombstoned again, including second-life published rows. The merge-request row is kept as a tombstone so comments cannot be duplicated later. Must be positive if set. |
+| `prune.max_open_age` | `720h` | Open merge requests with `last_seen_at` older than this are checked against GitLab. Closed or merged on HTTP 200 are marked closed and then follow `max_age`. Still-open ones keep their finding rows. Unreachable, unauthenticated, or 404 GitLab keeps the rows (404 is not closed) and logs a Warn per skipped lookup; if every lookup in a tick fails, Warn that stale-open published rows are not converging. crev cannot bound that growth without pruning unverified state — restore the token or close the merge request in GitLab. In-flight `claimed` findings are never deleted. Close-triggered prune is capped at 30s, same as the hourly ticker. Closed-and-aged tombstones run even if the stale-open pass hits that deadline. |
+
+Pre-v3 databases that already had `findings_pruned=1` migrate with `pruned_fingerprints_recorded=0`. Those leftover tombstones RecoverOnly every missing fingerprint (no duplicate) and log a Warn. `crev doctor` reports `store.legacy_tombstones`. Reopening the merge request, or one `DecideAndClaim` that records the fingerprints it saw, retires RecoverOnly-all so later new findings can post. Fingerprints seen under the fail-safe stay RecoverOnly (no blind post).
+
+Operator SQL:
+
+```sql
+SELECT project_path, mr_iid FROM merge_requests
+WHERE findings_pruned = 1 AND pruned_fingerprints_recorded = 0;
+```
 
 `PruneExpired` runs from `crev serve` (close/merge and an hourly ticker),
 not from `Open`.

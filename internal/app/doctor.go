@@ -15,6 +15,7 @@ import (
 	"gitlab.local/tools/codereview/internal/config"
 	"gitlab.local/tools/codereview/internal/lang"
 	"gitlab.local/tools/codereview/internal/model"
+	"gitlab.local/tools/codereview/internal/store"
 	"gitlab.local/tools/codereview/internal/vcs/gitlab"
 )
 
@@ -42,7 +43,7 @@ func Doctor(ctx context.Context, cfg *config.Config, log *slog.Logger) DoctorRes
 	checks = append(checks, checkLLM(ctx, cfg))
 	tok, api := checkGitLab(ctx, cfg)
 	checks = append(checks, tok, api)
-	checks = append(checks, checkStore(cfg))
+	checks = append(checks, checkStore(ctx, cfg)...)
 	checks = append(checks, checkTreeSitter())
 	for _, p := range cfg.Context.Providers {
 		if !p.Enabled || p.Type != "mcp" {
@@ -166,18 +167,18 @@ func checkGitLab(ctx context.Context, cfg *config.Config) (tokenCheck, apiCheck 
 	return tokenCheck, apiCheck
 }
 
-func checkStore(cfg *config.Config) Check {
+func checkStore(ctx context.Context, cfg *config.Config) []Check {
 	c := Check{Name: "store"}
 	if !cfg.Store.EnabledStore() {
 		c.OK = true
 		c.Skipped = true
 		c.Detail = "disabled"
-		return c
+		return []Check{c}
 	}
 	path := cfg.Store.Path
 	if path == "" {
 		c.Detail = "path is empty"
-		return c
+		return []Check{c}
 	}
 	dir := filepath.Dir(path)
 	if dir == "" || dir == "." {
@@ -185,19 +186,71 @@ func checkStore(cfg *config.Config) Check {
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		c.Detail = redactSecrets(err.Error(), cfg)
-		return c
+		return []Check{c}
 	}
 	f, err := os.CreateTemp(dir, "crev-doctor-*")
 	if err != nil {
 		c.Detail = redactSecrets(err.Error(), cfg)
-		return c
+		return []Check{c}
 	}
 	name := f.Name()
 	_ = f.Close()
 	_ = os.Remove(name)
 	c.OK = true
 	c.Detail = "writable " + path
-	return c
+	return append([]Check{c}, checkStoreInventory(ctx, cfg, path)...)
+}
+
+func checkStoreInventory(ctx context.Context, cfg *config.Config, path string) []Check {
+	legacy := Check{Name: "store.legacy_tombstones", OK: true, Skipped: true, Detail: "no database yet"}
+	stale := Check{Name: "store.stale_open", OK: true, Skipped: true, Detail: "no database yet"}
+	if _, err := os.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			return []Check{legacy, stale}
+		}
+		legacy.Skipped = false
+		legacy.OK = false
+		legacy.Detail = redactSecrets(err.Error(), cfg)
+		stale.Skipped = false
+		stale.OK = false
+		stale.Detail = redactSecrets(err.Error(), cfg)
+		return []Check{legacy, stale}
+	}
+	st, err := store.OpenConfig(cfg.Store)
+	if err != nil {
+		legacy.Skipped = false
+		legacy.OK = false
+		legacy.Detail = redactSecrets(err.Error(), cfg)
+		stale.Skipped = false
+		stale.OK = false
+		stale.Detail = redactSecrets(err.Error(), cfg)
+		return []Check{legacy, stale}
+	}
+	defer func() { _ = st.Close() }()
+	n, err := st.CountLegacyTombstones(ctx)
+	legacy.Skipped = false
+	if err != nil {
+		legacy.OK = false
+		legacy.Detail = redactSecrets(err.Error(), cfg)
+	} else {
+		legacy.OK = true
+		if n == 0 {
+			legacy.Detail = "0 pre-v3 tombstones"
+		} else {
+			legacy.Detail = fmt.Sprintf("%d pre-v3 tombstone(s) apply recover-only to unknown fingerprints until reopen or one DecideAndClaim records a list; SELECT project_path, mr_iid FROM merge_requests WHERE findings_pruned = 1 AND pruned_fingerprints_recorded = 0", n)
+		}
+	}
+	cutoff := time.Now().Add(-cfg.Store.PruneOpenAge())
+	openN, err := st.CountStaleOpen(ctx, cutoff)
+	stale.Skipped = false
+	if err != nil {
+		stale.OK = false
+		stale.Detail = redactSecrets(err.Error(), cfg)
+	} else {
+		stale.OK = true
+		stale.Detail = fmt.Sprintf("%d stale-open merge request(s) older than prune.max_open_age; prune keeps their published rows unless GitLab returns 200 closed/merged or a close webhook arrives — a revoked token cannot bound that growth", openN)
+	}
+	return []Check{legacy, stale}
 }
 
 func checkTreeSitter() Check {

@@ -117,6 +117,7 @@ func newServeRunner(cfg *config.Config, log *slog.Logger) (server.Runner, func(s
 			parser.Close()
 			return nil, nil, nil, fmt.Errorf("serve store: %w", err)
 		}
+		st.SetLogger(log)
 	}
 	runner := func(ctx context.Context, project string, mrIID int) error {
 		return app.ServeReview(ctx, cfg, project, mrIID, app.Deps{

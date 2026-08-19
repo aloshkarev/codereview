@@ -1,10 +1,13 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -170,6 +173,91 @@ func TestMarkOpenClearsClosedFlag(t *testing.T) {
 	}
 }
 
+func TestMarkOpenClearsFindingsPrunedSoSecondLifeTombstones(t *testing.T) {
+	st := openTemp(t)
+	first := finding("r", "a.go", "first-life", 1, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(first, "p", 1, "h1")); err != nil {
+		t.Fatal(err)
+	}
+	forceTombstone(t, st, "p", 1)
+	if !mergeRequestFindingsPruned(t, st, "p", 1) {
+		t.Fatal("first tombstone must set findings_pruned")
+	}
+	if got := tombstoneFingerprintCount(t, st, "p", 1); got != 1 {
+		t.Fatalf("first-life fingerprints = %d, want 1", got)
+	}
+
+	if err := st.MarkOpen(ctx(), "p", 1); err != nil {
+		t.Fatal(err)
+	}
+	if mergeRequestFindingsPruned(t, st, "p", 1) {
+		t.Fatal("findings_pruned is an episode flag; MarkOpen must clear it")
+	}
+	if got := tombstoneFingerprintCount(t, st, "p", 1); got != 1 {
+		t.Fatalf("MarkOpen dropped tombstone identities: %d", got)
+	}
+
+	second := finding("r2", "b.go", "second-life", 2, model.SeverityMinor)
+	if err := st.RecordPublished(ctx(), published(second, "p", 1, "h2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkClosed(ctx(), "p", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET closed_at = 1 WHERE project_path = ? AND mr_iid = ?`, "p", 1); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.PruneOlderThan(ctx(), time.Unix(100, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("second tombstone = %d, want 1 (reopened then re-abandoned MR)", n)
+	}
+	rows, err := st.PublishedFor(ctx(), "p", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.Status == StatusPublished {
+			t.Fatalf("stranded second-life published row: %+v", r)
+		}
+	}
+	if got := tombstoneFingerprintCount(t, st, "p", 1); got != 2 {
+		t.Fatalf("tombstone fingerprints = %d, want 2 (first-life kept, second-life copied)", got)
+	}
+	again, err := st.PruneOlderThan(ctx(), time.Unix(100, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again != 0 {
+		t.Fatalf("third prune = %d, want 0", again)
+	}
+	third := finding("r3", "c.go", "third-life", 3, model.SeverityMajor)
+	decs, err := st.DecideAndClaim(ctx(), DecideInput{
+		ProjectPath: "p",
+		MRIID:       1,
+		HeadSHA:     "h3",
+		Findings:    []model.Finding{first, second, third},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]Decision{}
+	for _, d := range decs {
+		got[d.Finding.Fingerprint] = d
+	}
+	if d := got[first.Fingerprint]; d.Action != ActionReconcile || !d.RecoverOnly {
+		t.Fatalf("first-life after second tombstone = %v recoverOnly=%v, want recover-only", d.Action, d.RecoverOnly)
+	}
+	if d := got[second.Fingerprint]; d.Action != ActionReconcile || !d.RecoverOnly {
+		t.Fatalf("second-life after second tombstone = %v recoverOnly=%v, want recover-only", d.Action, d.RecoverOnly)
+	}
+	if d := got[third.Fingerprint]; d.Action != ActionPost || d.RecoverOnly {
+		t.Fatalf("never-published after second tombstone = %v recoverOnly=%v, want post", d.Action, d.RecoverOnly)
+	}
+}
+
 func TestClosedUnknownMergeRequest(t *testing.T) {
 	st := openTemp(t)
 	_, err := st.Closed(ctx(), "missing", 1)
@@ -205,6 +293,7 @@ func TestPruneStaleOpenWithoutLookupKeepsFindings(t *testing.T) {
 
 func TestPruneStaleOpenLookup404KeepsFindings(t *testing.T) {
 	st := openTemp(t)
+	logBuf := captureStoreLog(t, st)
 	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
 	if err := st.RecordPublished(ctx(), published(a, "stale/p", 1, "h")); err != nil {
 		t.Fatal(err)
@@ -231,6 +320,10 @@ func TestPruneStaleOpenLookup404KeepsFindings(t *testing.T) {
 	closed, err := st.Closed(ctx(), "stale/p", 1)
 	if err != nil || closed {
 		t.Fatalf("404 must not start the closed max_age clock: closed=%v err=%v", closed, err)
+	}
+	got := logBuf.String()
+	if !strings.Contains(got, "404") || !strings.Contains(got, "keeping published rows") {
+		t.Fatalf("404 lookup skip must be logged: %q", got)
 	}
 }
 
@@ -268,6 +361,7 @@ func TestPruneStaleOpenStopsWhenContextDone(t *testing.T) {
 
 func TestPruneStaleOpenLookupErrorKeepsFindings(t *testing.T) {
 	st := openTemp(t)
+	logBuf := captureStoreLog(t, st)
 	a := finding("r", "a.go", "x", 1, model.SeverityInfo)
 	if err := st.RecordPublished(ctx(), published(a, "stale/p", 1, "h")); err != nil {
 		t.Fatal(err)
@@ -275,8 +369,9 @@ func TestPruneStaleOpenLookupErrorKeepsFindings(t *testing.T) {
 	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "stale/p"); err != nil {
 		t.Fatal(err)
 	}
+	const leaked = "glpat-THIS-MUST-NOT-APPEAR-IN-LOGS"
 	n, err := st.PruneStaleOpenVerified(ctx(), time.Unix(100, 0), func(context.Context, string, int) (MRState, error) {
-		return "", fmt.Errorf("gitlab 401 unauthorized")
+		return "", fmt.Errorf("gitlab 401 unauthorized token=%s", leaked)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -290,6 +385,46 @@ func TestPruneStaleOpenLookupErrorKeepsFindings(t *testing.T) {
 	}
 	if len(rows) != 1 {
 		t.Fatalf("unauthenticated GitLab dropped finding rows: %d", len(rows))
+	}
+	got := logBuf.String()
+	if !strings.Contains(got, "stale/p") || !strings.Contains(got, "mr_iid") || !strings.Contains(got, "401") {
+		t.Fatalf("lookup skip must be visible to an operator: log=%q", got)
+	}
+	if !strings.Contains(got, "keeping published rows") {
+		t.Fatalf("log must say rows are kept: %q", got)
+	}
+	if strings.Contains(got, leaked) || strings.Contains(got, "glpat-THIS") {
+		t.Fatalf("token leaked in prune log: %q", got)
+	}
+}
+
+func TestPruneStaleOpenAllLookupErrorsWarnsRowsDoNotConverge(t *testing.T) {
+	st := openTemp(t)
+	logBuf := captureStoreLog(t, st)
+	for i := 1; i <= 3; i++ {
+		a := finding("r", "a.go", fmt.Sprintf("x%d", i), i, model.SeverityInfo)
+		if err := st.RecordPublished(ctx(), published(a, "stale/p", i, "h")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "stale/p"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.PruneStaleOpenVerified(ctx(), time.Unix(100, 0), func(context.Context, string, int) (MRState, error) {
+		return "", fmt.Errorf("gitlab 401 token revoked")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("marked closed = %d, want 0", n)
+	}
+	got := logBuf.String()
+	if !strings.Contains(got, "not converging") {
+		t.Fatalf("all-error tick must Warn that stale-open rows are not converging: %q", got)
+	}
+	if strings.Contains(got, "glpat-") {
+		t.Fatalf("token prefix in log: %q", got)
 	}
 }
 
@@ -406,6 +541,84 @@ func TestPruneOlderThanKeepsDismissedAndResolved(t *testing.T) {
 	}
 	if again != 0 {
 		t.Fatalf("second tombstone = %d, want 0", again)
+	}
+}
+
+func TestPruneClosedDoesNotRecordEmptyLegacyFingerprintList(t *testing.T) {
+	st := openTemp(t)
+	st.SetLogger(slog.New(slog.DiscardHandler))
+	if err := st.MarkClosed(ctx(), "p", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx(), `
+UPDATE merge_requests SET findings_pruned = 1, pruned_fingerprints_recorded = 0, closed_at = 1
+WHERE project_path = ? AND mr_iid = ?
+`, "p", 1); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.PruneClosed(ctx(), "p", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("PruneClosed = %d, want 1", n)
+	}
+	if mergeRequestPrunedFingerprintsRecorded(t, st, "p", 1) {
+		t.Fatal("PruneClosed must not set pruned_fingerprints_recorded on an empty legacy tombstone")
+	}
+	fresh := finding("r", "a.go", "never-published", 1, model.SeverityInfo)
+	decs, err := st.DecideAndClaim(ctx(), DecideInput{ProjectPath: "p", MRIID: 1, HeadSHA: "h", Findings: []model.Finding{fresh}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 1 || decs[0].Action != ActionReconcile || !decs[0].RecoverOnly {
+		t.Fatalf("after empty PruneClosed = %v recoverOnly=%v, want recover-only (legacy list still unknown)", actionsOf(decs), len(decs) == 1 && decs[0].RecoverOnly)
+	}
+}
+
+func TestPruneExpiredTombstonesClosedAgedWhenStaleOpenCanceled(t *testing.T) {
+	st := openTemp(t)
+	closed := finding("r", "a.go", "closed-aged", 1, model.SeverityInfo)
+	if err := st.RecordPublished(ctx(), published(closed, "closed/p", 1, "h")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkClosed(ctx(), "closed/p", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET closed_at = 1 WHERE project_path = ?`, "closed/p"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		a := finding("r", "a.go", fmt.Sprintf("stale-%d", i), i, model.SeverityInfo)
+		if err := st.RecordPublished(ctx(), published(a, "stale/p", i, "h")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.db.ExecContext(ctx(), `UPDATE merge_requests SET last_seen_at = 1 WHERE project_path = ?`, "stale/p"); err != nil {
+		t.Fatal(err)
+	}
+	pctx, cancel := context.WithCancel(ctx())
+	defer cancel()
+	calls := 0
+	n, err := st.PruneExpiredVerified(pctx, func(context.Context, string, int) (MRState, error) {
+		calls++
+		if calls == 1 {
+			cancel()
+		}
+		return "", fmt.Errorf("slow gitlab")
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v n=%d calls=%d, want context.Canceled", err, n, calls)
+	}
+	if n < 1 {
+		t.Fatalf("tombstoned = %d, want at least the closed-aged MR before the stale-open cancel", n)
+	}
+	rows, err := st.PublishedFor(ctx(), "closed/p", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("closed-aged published rows survived a cancelled stale-open pass: %d", len(rows))
 	}
 }
 
@@ -584,4 +797,35 @@ SELECT findings_pruned FROM merge_requests WHERE project_path = ? AND mr_iid = ?
 		t.Fatal(err)
 	}
 	return v != 0
+}
+
+func mergeRequestPrunedFingerprintsRecorded(t *testing.T, st *Store, project string, iid int) bool {
+	t.Helper()
+	var v int
+	err := st.db.QueryRowContext(ctx(), `
+SELECT pruned_fingerprints_recorded FROM merge_requests WHERE project_path = ? AND mr_iid = ?
+`, project, iid).Scan(&v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v != 0
+}
+
+func tombstoneFingerprintCount(t *testing.T, st *Store, project string, iid int) int {
+	t.Helper()
+	var n int
+	err := st.db.QueryRowContext(ctx(), `
+SELECT COUNT(*) FROM tombstone_fingerprints WHERE project_path = ? AND mr_iid = ?
+`, project, iid).Scan(&n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func captureStoreLog(t *testing.T, st *Store) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	st.SetLogger(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	return &buf
 }

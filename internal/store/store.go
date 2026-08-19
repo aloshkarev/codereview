@@ -19,7 +19,11 @@
 // discussions for FingerprintMarker before posting or resolving. A tombstone
 // miss must not post: the thread may have been deleted by a human. That
 // distinction lives in tombstone_fingerprints (and, for pre-v3 databases,
-// findings_pruned without a recorded list). It survives claim, crash,
+// findings_pruned without a recorded list, until the merge request is
+// reopened or one DecideAndClaim records the fingerprints it saw).
+// findings_pruned itself is an episode flag: MarkOpen clears it so a
+// later closed-and-aged prune can tombstone second-life published rows.
+// It survives claim, crash,
 // restart, and a second DecideAndClaim. Omitting the marker, ignoring
 // reconcile, calling Decide on a live run, or recording empty ids silently
 // loses the no-duplicate guarantee.
@@ -30,6 +34,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -51,6 +56,7 @@ var (
 )
 
 type Store struct {
+	log          *slog.Logger
 	db           *sql.DB
 	path         string
 	pruneAge     time.Duration
@@ -132,7 +138,7 @@ func OpenConfig(cfg config.Store) (*Store, error) {
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, path: path, pruneAge: cfg.PruneAge(), pruneOpenAge: cfg.PruneOpenAge()}
+	s := &Store{db: db, path: path, pruneAge: cfg.PruneAge(), pruneOpenAge: cfg.PruneOpenAge(), log: slog.Default()}
 	if err := s.Ping(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -181,6 +187,25 @@ func (s *Store) Close() error {
 		return fmt.Errorf("store: close %s: %w", s.path, err)
 	}
 	return nil
+}
+
+// SetLogger directs store Warn lines (legacy tombstones, skipped GitLab
+// lookups) to log. Nil uses slog.Default.
+func (s *Store) SetLogger(log *slog.Logger) {
+	if s == nil {
+		return
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	s.log = log
+}
+
+func (s *Store) logger() *slog.Logger {
+	if s != nil && s.log != nil {
+		return s.log
+	}
+	return slog.Default()
 }
 
 func (s *Store) Ping(ctx context.Context) error {
@@ -367,6 +392,34 @@ ORDER BY fingerprint
 		return nil, fmt.Errorf("store: published for: %w", err)
 	}
 	return rows, nil
+}
+
+// CountLegacyTombstones returns how many merge requests still apply
+// RecoverOnly to every missing fingerprint because they were tombstoned
+// before schema v3 recorded a fingerprint list.
+func (s *Store) CountLegacyTombstones(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM merge_requests WHERE findings_pruned = 1 AND pruned_fingerprints_recorded = 0
+`).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("store: count legacy tombstones: %w", err)
+	}
+	return n, nil
+}
+
+// CountStaleOpen returns how many open merge requests have not been seen
+// since cutoff. Doctor uses this to show rows that prune will not drop
+// unless GitLab returns 200 closed/merged.
+func (s *Store) CountStaleOpen(ctx context.Context, cutoff time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM merge_requests WHERE closed = 0 AND last_seen_at < ?
+`, cutoff.Unix()).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("store: count stale open: %w", err)
+	}
+	return n, nil
 }
 
 func (s *Store) SummaryNoteID(ctx context.Context, projectPath string, mrIID int) (int, bool, error) {

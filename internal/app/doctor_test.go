@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,9 @@ import (
 	"time"
 
 	"gitlab.local/tools/codereview/internal/config"
+	"gitlab.local/tools/codereview/internal/store"
+
+	_ "modernc.org/sqlite"
 )
 
 func TestDoctorAnalyzerPresentMissingSkipped(t *testing.T) {
@@ -166,6 +170,45 @@ func TestDoctorStoreDisabledIsSkipped(t *testing.T) {
 	st := checkByName(res, "store")
 	if !st.Skipped {
 		t.Fatalf("disabled store should skip: %+v", st)
+	}
+	if checkExists(res, "store.legacy_tombstones") {
+		t.Fatal("disabled store must not probe legacy tombstones")
+	}
+}
+
+func TestDoctorReportsLegacyTombstones(t *testing.T) {
+	cfg := testCFG(t)
+	st, err := store.Open(cfg.Store.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkClosed(context.Background(), "group/proj", 9); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(cfg.Store.Path)+"?mode=rw&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE merge_requests SET findings_pruned = 1, pruned_fingerprints_recorded = 0 WHERE project_path = ? AND mr_iid = ?`, "group/proj", 9); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	res := Doctor(context.Background(), cfg, discardLog())
+	legacy := checkByName(res, "store.legacy_tombstones")
+	if !legacy.OK {
+		t.Fatalf("legacy tombstones must not fail doctor: %+v", legacy)
+	}
+	if !strings.Contains(legacy.Detail, "1") || !strings.Contains(legacy.Detail, "recover-only") {
+		t.Fatalf("detail must name the count and the fail-safe: %+v", legacy)
+	}
+	if !strings.Contains(legacy.Detail, "pruned_fingerprints_recorded") {
+		t.Fatalf("detail must include the operator SQL hint: %+v", legacy)
 	}
 }
 

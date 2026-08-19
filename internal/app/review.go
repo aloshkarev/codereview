@@ -293,6 +293,7 @@ func publishReport(ctx context.Context, cfg *config.Config, opts ReviewOptions, 
 			if err != nil {
 				return rep, out, fmt.Errorf("review store: %w", err)
 			}
+			opened.SetLogger(log)
 			defer func() { _ = opened.Close() }()
 			st = opened
 		}
