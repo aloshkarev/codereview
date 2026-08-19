@@ -305,6 +305,9 @@ review:
 
 # GitLab publish (T19). Omitted inline/summary/commit_status are on;
 # explicit false is honoured. dry_run stays off unless set (CREV_DRY_RUN).
+# inline: false turns off new/updated inline comments only. Existing threads
+# for findings still in the report stay open; threads for findings that have
+# disappeared are still resolved; new findings go to the summary note.
 publish:
   inline: true
   summary: true

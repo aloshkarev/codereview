@@ -104,6 +104,7 @@ func (a *Aggregate) Run(ctx context.Context, st *State) error {
 		Findings:           kept,
 		Summary:            summary,
 		Refs:               st.Change.Refs,
+		Change:             st.Change,
 		ProjectPath:        st.Change.ProjectPath,
 		MRIID:              st.Change.MRIID,
 		Stats:              stats,

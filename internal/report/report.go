@@ -49,6 +49,9 @@ type Report struct {
 	Stats       Stats
 	GeneratedAt time.Time
 	ToolVersion string
+	// Change is the merge-request diff. T19 uses it to set GitLab
+	// discussion old_path on renames; renderers ignore it.
+	Change *model.ChangeSet
 
 	Degraded           bool
 	Incomplete         bool

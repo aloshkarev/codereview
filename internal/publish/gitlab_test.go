@@ -76,6 +76,58 @@ func (c *captured) count(method, substr string) int {
 	return n
 }
 
+func (c *captured) summaryBodies() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []string
+	for i, r := range c.reqs {
+		if strings.Contains(r.URL.Path, "/discussions") {
+			continue
+		}
+		if !strings.Contains(r.URL.Path, "/notes") {
+			continue
+		}
+		if r.Method != http.MethodPost && r.Method != http.MethodPut {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal(c.bodies[i], &m); err != nil {
+			continue
+		}
+		if s, ok := m["body"].(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func lastSummaryBody(t *testing.T, cap *captured) string {
+	t.Helper()
+	bodies := cap.summaryBodies()
+	if len(bodies) == 0 {
+		t.Fatalf("missing summary note: %v", cap.methods())
+	}
+	return bodies[len(bodies)-1]
+}
+
+func notInlineSectionLists(t *testing.T, body, title string) {
+	t.Helper()
+	idx := strings.Index(strings.ToLower(body), "## not posted inline")
+	if idx < 0 {
+		t.Fatalf("missing Not posted inline heading:\n%s", body)
+	}
+	section := body[idx:]
+	if end := strings.Index(section[2:], "\n## "); end >= 0 {
+		section = section[:end+2]
+	}
+	if strings.Contains(section, "\nNone.") && !strings.Contains(section, title) {
+		t.Fatalf("not-inline section says None. and omits %q:\n%s", title, body)
+	}
+	if !strings.Contains(section, title) {
+		t.Fatalf("not-inline section missing %q:\n%s", title, body)
+	}
+}
+
 func decodeJSON(t *testing.T, body []byte) map[string]any {
 	t.Helper()
 	var m map[string]any
@@ -126,9 +178,13 @@ func openStore(t *testing.T) *store.Store {
 	return st
 }
 
-func onPublish() config.Publish {
-	t, s, c := true, true, true
-	return config.Publish{Inline: &t, Summary: &s, CommitStatus: &c}
+func onPublish(t *testing.T) config.Publish {
+	t.Helper()
+	on, s, c := true, true, true
+	return config.Publish{
+		Inline: &on, Summary: &s, CommitStatus: &c,
+		Artifacts: config.Artifacts{Dir: t.TempDir()},
+	}
 }
 
 func logger() *slog.Logger {
@@ -245,7 +301,7 @@ func muxOK(cap *captured, extra func(http.ResponseWriter, *http.Request) bool) h
 func TestPublishAddedLineSendsNewLineOmitsOldLine(t *testing.T) {
 	cap := &captured{}
 	st := openStore(t)
-	p := newPublisher(t, muxOK(cap, nil), st, onPublish())
+	p := newPublisher(t, muxOK(cap, nil), st, onPublish(t))
 	out, err := p.Publish(context.Background(), baseReport(addedFinding()))
 	if err != nil {
 		t.Fatalf("Publish: %v", err)
@@ -288,7 +344,7 @@ func TestPublishAddedLineSendsNewLineOmitsOldLine(t *testing.T) {
 func TestPublishRemovedLineSendsOldLineOmitsNewLine(t *testing.T) {
 	cap := &captured{}
 	st := openStore(t)
-	p := newPublisher(t, muxOK(cap, nil), st, onPublish())
+	p := newPublisher(t, muxOK(cap, nil), st, onPublish(t))
 	_, err := p.Publish(context.Background(), baseReport(removedFinding()))
 	if err != nil {
 		t.Fatalf("Publish: %v", err)
@@ -325,11 +381,12 @@ func TestPublishLineNotInDiffMovesToSummaryAndContinues(t *testing.T) {
 		}
 		return false
 	})
-	p := newPublisher(t, h, st, onPublish())
+	p := newPublisher(t, h, st, onPublish(t))
 	second := addedFinding()
 	second.Fingerprint = "fp-ok"
 	second.Path = "pkg/ok.go"
 	second.Line = 3
+	second.Title = "ok finding"
 	out, err := p.Publish(context.Background(), baseReport(addedFinding(), second))
 	if err != nil {
 		t.Fatalf("Publish: %v", err)
@@ -342,6 +399,18 @@ func TestPublishLineNotInDiffMovesToSummaryAndContinues(t *testing.T) {
 	}
 	if cap.count(http.MethodPost, "/notes") < 1 {
 		t.Error("expected summary note after line-not-in-diff skip")
+	}
+	note := lastSummaryBody(t, cap)
+	notInlineSectionLists(t, note, addedFinding().Title)
+	notInlineSectionLists(t, note, "pkg/auth.go")
+	if !strings.Contains(strings.ToLower(note), "line not in diff") {
+		t.Errorf("summary must name the skip reason:\n%s", note)
+	}
+	if strings.Contains(note, second.Title) && strings.Contains(strings.ToLower(note), "not posted inline") {
+		sec := note[strings.Index(strings.ToLower(note), "## not posted inline"):]
+		if strings.Contains(sec, second.Title) {
+			t.Errorf("posted finding listed as not inline:\n%s", note)
+		}
 	}
 }
 
@@ -362,7 +431,7 @@ func TestPublishSkipUnchangedFingerprintMakesNoDiscussionHTTP(t *testing.T) {
 		t.Fatalf("RecordPublished: %v", err)
 	}
 	cap := &captured{}
-	p := newPublisher(t, muxOK(cap, nil), st, onPublish())
+	p := newPublisher(t, muxOK(cap, nil), st, onPublish(t))
 	out, err := p.Publish(context.Background(), baseReport(f))
 	if err != nil {
 		t.Fatalf("Publish: %v", err)
@@ -378,7 +447,7 @@ func TestPublishSkipUnchangedFingerprintMakesNoDiscussionHTTP(t *testing.T) {
 func TestPublishCreateRecordsIDsAndEmbedsMarker(t *testing.T) {
 	cap := &captured{}
 	st := openStore(t)
-	p := newPublisher(t, muxOK(cap, nil), st, onPublish())
+	p := newPublisher(t, muxOK(cap, nil), st, onPublish(t))
 	f := addedFinding()
 	_, err := p.Publish(context.Background(), baseReport(f))
 	if err != nil {
@@ -419,7 +488,7 @@ func TestPublishLineMovedUpdatesNotCreates(t *testing.T) {
 		t.Fatalf("RecordPublished: %v", err)
 	}
 	cap := &captured{}
-	p := newPublisher(t, muxOK(cap, nil), st, onPublish())
+	p := newPublisher(t, muxOK(cap, nil), st, onPublish(t))
 	_, err := p.Publish(context.Background(), baseReport(f))
 	if err != nil {
 		t.Fatalf("Publish: %v", err)
@@ -429,6 +498,15 @@ func TestPublishLineMovedUpdatesNotCreates(t *testing.T) {
 	}
 	if cap.count(http.MethodPut, "/notes/") == 0 && cap.count(http.MethodPut, "/discussions/") == 0 {
 		t.Errorf("expected update PUT, got %v", cap.methods())
+	}
+	_, body, ok := cap.find(http.MethodPut, "/notes/")
+	if !ok {
+		t.Fatalf("missing note PUT: %v", cap.methods())
+	}
+	m := decodeJSON(t, body)
+	b, _ := m["body"].(string)
+	if !strings.Contains(b, store.FingerprintMarker(f.Fingerprint)) {
+		t.Errorf("update body dropped fingerprint marker: %s", b)
 	}
 }
 
@@ -449,7 +527,7 @@ func TestPublishFindingGoneResolvesThenConfirms(t *testing.T) {
 		t.Fatalf("RecordPublished: %v", err)
 	}
 	cap := &captured{}
-	p := newPublisher(t, muxOK(cap, nil), st, onPublish())
+	p := newPublisher(t, muxOK(cap, nil), st, onPublish(t))
 	out, err := p.Publish(context.Background(), baseReport())
 	if err != nil {
 		t.Fatalf("Publish: %v", err)
@@ -502,7 +580,7 @@ func TestPublishReconcileFindingPresentMarkerFoundDoesNotDuplicate(t *testing.T)
 		}
 		return false
 	})
-	p := newPublisher(t, h, st, onPublish())
+	p := newPublisher(t, h, st, onPublish(t))
 	_, err := p.Publish(context.Background(), baseReport(f))
 	if err != nil {
 		t.Fatalf("Publish: %v", err)
@@ -528,7 +606,7 @@ func TestPublishReconcileFindingPresentMarkerMissingPostsOnce(t *testing.T) {
 		t.Fatalf("DecideAndClaim: %v", err)
 	}
 	cap := &captured{}
-	p := newPublisher(t, muxOK(cap, nil), st, onPublish())
+	p := newPublisher(t, muxOK(cap, nil), st, onPublish(t))
 	_, err := p.Publish(context.Background(), baseReport(f))
 	if err != nil {
 		t.Fatalf("Publish: %v", err)
@@ -556,7 +634,7 @@ func TestPublishReconcileFindingGoneMarkerFoundResolves(t *testing.T) {
 		}
 		return false
 	})
-	p := newPublisher(t, h, st, onPublish())
+	p := newPublisher(t, h, st, onPublish(t))
 	out, err := p.Publish(context.Background(), baseReport())
 	if err != nil {
 		t.Fatalf("Publish: %v", err)
@@ -582,7 +660,7 @@ func TestPublishReconcileFindingGoneMarkerMissingConfirmsWithoutResolveHTTP(t *t
 		t.Fatalf("DecideAndClaim: %v", err)
 	}
 	cap := &captured{}
-	p := newPublisher(t, muxOK(cap, nil), st, onPublish())
+	p := newPublisher(t, muxOK(cap, nil), st, onPublish(t))
 	_, err := p.Publish(context.Background(), baseReport())
 	if err != nil {
 		t.Fatalf("Publish: %v", err)
@@ -601,7 +679,7 @@ func TestPublishReconcileFindingGoneMarkerMissingConfirmsWithoutResolveHTTP(t *t
 func TestPublishSummaryCreatesThenUpdatesInPlace(t *testing.T) {
 	st := openStore(t)
 	cap := &captured{}
-	p := newPublisher(t, muxOK(cap, nil), st, onPublish())
+	p := newPublisher(t, muxOK(cap, nil), st, onPublish(t))
 	rep := baseReport()
 	out, err := p.Publish(context.Background(), rep)
 	if err != nil {
@@ -614,7 +692,7 @@ func TestPublishSummaryCreatesThenUpdatesInPlace(t *testing.T) {
 		t.Errorf("create notes = %v", cap.methods())
 	}
 	cap2 := &captured{}
-	p2 := newPublisher(t, muxOK(cap2, nil), st, onPublish())
+	p2 := newPublisher(t, muxOK(cap2, nil), st, onPublish(t))
 	_, err = p2.Publish(context.Background(), rep)
 	if err != nil {
 		t.Fatalf("second: %v", err)
@@ -636,7 +714,7 @@ func TestPublishSummaryCreatesThenUpdatesInPlace(t *testing.T) {
 func TestPublishCommitStatusSuccessAndFailure(t *testing.T) {
 	st := openStore(t)
 	cap := &captured{}
-	p := newPublisher(t, muxOK(cap, nil), st, onPublish())
+	p := newPublisher(t, muxOK(cap, nil), st, onPublish(t))
 	rep := baseReport()
 	out, err := p.Publish(context.Background(), rep)
 	if err != nil {
@@ -661,7 +739,7 @@ func TestPublishCommitStatusSuccessAndFailure(t *testing.T) {
 		t.Errorf("description should name counts: %s", desc)
 	}
 
-	p2 := newPublisher(t, muxOK(&captured{}, nil), openStore(t), onPublish())
+	p2 := newPublisher(t, muxOK(&captured{}, nil), openStore(t), onPublish(t))
 	hot := baseReport(addedFinding())
 	hot.GateFailed = true
 	out, err = p2.Publish(context.Background(), hot)
@@ -673,7 +751,7 @@ func TestPublishCommitStatusSuccessAndFailure(t *testing.T) {
 	}
 
 	cap3 := &captured{}
-	p3 := newPublisher(t, muxOK(cap3, nil), openStore(t), onPublish())
+	p3 := newPublisher(t, muxOK(cap3, nil), openStore(t), onPublish(t))
 	deg := baseReport()
 	deg.Degraded = true
 	deg.Incomplete = true
@@ -704,7 +782,7 @@ func TestPublishDryRunMakesNoHTTPAndNoStoreWrites(t *testing.T) {
 		http.Error(w, "dry-run must not call GitLab", 500)
 	}))
 	t.Cleanup(srv.Close)
-	cfg := onPublish()
+	cfg := onPublish(t)
 	cfg.DryRun = true
 	p := NewGitLab(newClient(t, srv), st, cfg, logger())
 	out, err := p.Publish(context.Background(), baseReport(addedFinding()))
@@ -725,7 +803,7 @@ func TestPublishDryRunMakesNoHTTPAndNoStoreWrites(t *testing.T) {
 func TestPublishArtifactsWhenAPIUnreachable(t *testing.T) {
 	st := openStore(t)
 	dir := t.TempDir()
-	cfg := onPublish()
+	cfg := onPublish(t)
 	cfg.Artifacts = config.Artifacts{
 		Dir: dir, CodeQuality: "cq.json", SAST: "sast.json", Markdown: "r.md", SASTSchemaVersion: "15.2.1",
 	}
@@ -759,7 +837,7 @@ func TestPublish429IsFatalNotLineNotInDiff(t *testing.T) {
 		}
 		return false
 	})
-	p := newPublisher(t, h, st, onPublish())
+	p := newPublisher(t, h, st, onPublish(t))
 	_, err := p.Publish(context.Background(), baseReport(addedFinding()))
 	if err == nil {
 		t.Fatal("429 must fail the run")
@@ -779,7 +857,7 @@ func TestPublishTokenNeverAppearsInErrorNoteOrLog(t *testing.T) {
 	})
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	p := NewGitLab(newClient(t, srv), st, onPublish(), log)
+	p := NewGitLab(newClient(t, srv), st, onPublish(t), log)
 	out, err := p.Publish(context.Background(), baseReport(addedFinding()))
 	if err != nil && tokenIn(err) {
 		t.Error("returned error leaked the token")
@@ -796,4 +874,429 @@ func TestPublishTokenNeverAppearsInErrorNoteOrLog(t *testing.T) {
 
 func tokenIn(err error) bool {
 	return err != nil && strings.Contains(err.Error(), testToken)
+}
+
+func namedFinding(fp string, line int) model.Finding {
+	f := addedFinding()
+	f.Fingerprint = fp
+	f.Line = line
+	f.Title = fp
+	f.Evidence = nil
+	return f
+}
+
+func TestPublishNeverEligibleFindingListedInSummary(t *testing.T) {
+	cap := &captured{}
+	st := openStore(t)
+	p := newPublisher(t, muxOK(cap, nil), st, onPublish(t))
+	f := addedFinding()
+	f.InlineEligible = false
+	f.OldLine = 0
+	f.Title = "out of diff"
+	f.Fingerprint = "fp-ood"
+	out, err := p.Publish(context.Background(), baseReport(f))
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 0 {
+		t.Errorf("must not post inline: %v", cap.methods())
+	}
+	if out.InlineCreated != 0 {
+		t.Errorf("InlineCreated = %d", out.InlineCreated)
+	}
+	note := lastSummaryBody(t, cap)
+	notInlineSectionLists(t, note, "out of diff")
+	if !strings.Contains(strings.ToLower(note), "not eligible") {
+		t.Errorf("summary must say why:\n%s", note)
+	}
+}
+
+func TestPublishOtherCreateFailureListedInSummary(t *testing.T) {
+	cap := &captured{}
+	st := openStore(t)
+	h := muxOK(cap, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/discussions") && !strings.Contains(r.URL.Path, "/notes") {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"message":"400 Bad request - position sha mismatch"}`))
+			return true
+		}
+		return false
+	})
+	p := newPublisher(t, h, st, onPublish(t))
+	f := addedFinding()
+	f.Title = "sha mismatch finding"
+	out, err := p.Publish(context.Background(), baseReport(f))
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if out.InlineFailed < 1 {
+		t.Errorf("InlineFailed = %d, want >= 1", out.InlineFailed)
+	}
+	note := lastSummaryBody(t, cap)
+	notInlineSectionLists(t, note, "sha mismatch finding")
+	if !strings.Contains(strings.ToLower(note), "inline create failed") {
+		t.Errorf("summary must name the create failure:\n%s", note)
+	}
+}
+
+func TestPublishDemotedFindingDoesNotResolve(t *testing.T) {
+	st := openStore(t)
+	cap1 := &captured{}
+	p1 := newPublisher(t, muxOK(cap1, nil), st, onPublish(t))
+	f := addedFinding()
+	if _, err := p1.Publish(context.Background(), baseReport(f)); err != nil {
+		t.Fatalf("first: %v", err)
+	}
+	got, ok, err := st.AlreadyPublished(context.Background(), "group/proj", 7, f.Fingerprint)
+	if err != nil || !ok || got.DiscussionID == "" {
+		t.Fatalf("first record: ok=%v %+v err=%v", ok, got, err)
+	}
+
+	demoted := f
+	demoted.InlineEligible = false
+	demoted.OldLine = 0
+	cap2 := &captured{}
+	p2 := newPublisher(t, muxOK(cap2, nil), st, onPublish(t))
+	out, err := p2.Publish(context.Background(), baseReport(demoted))
+	if err != nil {
+		t.Fatalf("second: %v", err)
+	}
+	if out.InlineResolved != 0 {
+		t.Errorf("InlineResolved = %d, demotion must not resolve", out.InlineResolved)
+	}
+	for _, m := range cap2.methods() {
+		if strings.HasPrefix(m, "PUT ") && strings.Contains(m, "/discussions/") && !strings.Contains(m, "/notes/") {
+			t.Errorf("resolve HTTP on demotion: %v", cap2.methods())
+		}
+	}
+	note := lastSummaryBody(t, cap2)
+	notInlineSectionLists(t, note, f.Title)
+	got, ok, err = st.AlreadyPublished(context.Background(), "group/proj", 7, f.Fingerprint)
+	if err != nil || !ok {
+		t.Fatalf("second record: ok=%v err=%v", ok, err)
+	}
+	if got.Status == store.StatusResolved {
+		t.Errorf("store status = %s, demoted finding is still present", got.Status)
+	}
+}
+
+func TestPublishRenameSendsDistinctOldPath(t *testing.T) {
+	cap := &captured{}
+	st := openStore(t)
+	p := newPublisher(t, muxOK(cap, nil), st, onPublish(t))
+	f := addedFinding()
+	f.Path = "pkg/new.go"
+	f.Line = 4
+	f.Title = "renamed file finding"
+	f.Fingerprint = "fp-rename"
+	rep := baseReport(f)
+	rep.Change = &model.ChangeSet{Files: []model.FileChange{{
+		OldPath: "pkg/old.go",
+		NewPath: "pkg/new.go",
+		Kind:    model.ChangeRenamed,
+		Hunks: []model.Hunk{{
+			Lines: []model.Line{{Kind: model.LineAdded, NewLine: 4, Text: "x"}},
+		}},
+	}}}
+	if _, err := p.Publish(context.Background(), rep); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	_, body, ok := cap.find(http.MethodPost, "/discussions")
+	if !ok {
+		t.Fatal("missing discussion POST")
+	}
+	pos := positionOf(t, body)
+	oldPath, _ := pos["old_path"].(string)
+	newPath, _ := pos["new_path"].(string)
+	if oldPath != "pkg/old.go" || newPath != "pkg/new.go" {
+		t.Errorf("old_path=%q new_path=%q, want pkg/old.go -> pkg/new.go", oldPath, newPath)
+	}
+	if oldPath == newPath {
+		t.Error("rename must not send old_path == new_path")
+	}
+}
+
+func TestPublishInlineFalseResolvesGoneFindings(t *testing.T) {
+	st := openStore(t)
+	f := addedFinding()
+	if err := st.RecordPublished(context.Background(), store.PublishedFinding{
+		Fingerprint:  f.Fingerprint,
+		ProjectPath:  "group/proj",
+		MRIID:        7,
+		DiscussionID: "disc-gone",
+		NoteID:       8,
+		Path:         f.Path,
+		Line:         f.Line,
+		Severity:     f.Severity,
+		HeadSHA:      "headccc",
+	}); err != nil {
+		t.Fatalf("RecordPublished: %v", err)
+	}
+	cfg := onPublish(t)
+	off := false
+	cfg.Inline = &off
+	cap := &captured{}
+	p := newPublisher(t, muxOK(cap, nil), st, cfg)
+	out, err := p.Publish(context.Background(), baseReport())
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if out.InlineResolved != 1 {
+		t.Errorf("InlineResolved = %d", out.InlineResolved)
+	}
+	resolved := false
+	cap.mu.Lock()
+	for i, r := range cap.reqs {
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/discussions/disc-gone") && !strings.Contains(r.URL.Path, "/notes/") {
+			m := map[string]any{}
+			_ = json.Unmarshal(cap.bodies[i], &m)
+			if v, ok := m["resolved"]; ok && fmt.Sprint(v) == "true" {
+				resolved = true
+			}
+		}
+	}
+	cap.mu.Unlock()
+	if !resolved {
+		t.Errorf("expected resolve HTTP, got %v", cap.methods())
+	}
+	got, ok, err := st.AlreadyPublished(context.Background(), "group/proj", 7, f.Fingerprint)
+	if err != nil || !ok {
+		t.Fatalf("AlreadyPublished: ok=%v err=%v", ok, err)
+	}
+	if got.Status != store.StatusResolved {
+		t.Errorf("status = %s, want resolved", got.Status)
+	}
+}
+
+func TestPublishInlineFalseListsNewFindingInSummary(t *testing.T) {
+	cfg := onPublish(t)
+	off := false
+	cfg.Inline = &off
+	cap := &captured{}
+	p := newPublisher(t, muxOK(cap, nil), openStore(t), cfg)
+	f := addedFinding()
+	f.Title = "new while inline off"
+	if _, err := p.Publish(context.Background(), baseReport(f)); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 0 {
+		t.Errorf("inline:false must not create discussions: %v", cap.methods())
+	}
+	note := lastSummaryBody(t, cap)
+	notInlineSectionLists(t, note, f.Title)
+	if !strings.Contains(strings.ToLower(note), "inline commenting disabled") {
+		t.Errorf("summary must name the disable reason:\n%s", note)
+	}
+}
+
+func TestPublishReconcileTwoDiscussionsSameMarkerTakesFirst(t *testing.T) {
+	st := openStore(t)
+	f := addedFinding()
+	if _, err := st.DecideAndClaim(context.Background(), store.DecideInput{
+		ProjectPath: "group/proj", MRIID: 7, HeadSHA: "headccc", Findings: []model.Finding{f},
+	}); err != nil {
+		t.Fatalf("DecideAndClaim: %v", err)
+	}
+	cap := &captured{}
+	marker := store.FingerprintMarker(f.Fingerprint)
+	h := muxOK(cap, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/discussions") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("[" + discussionJSON("disc-one", 1, "first "+marker) + "," + discussionJSON("disc-two", 2, "second "+marker) + "]"))
+			return true
+		}
+		return false
+	})
+	p := newPublisher(t, h, st, onPublish(t))
+	if _, err := p.Publish(context.Background(), baseReport(f)); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if cap.count(http.MethodPost, "/discussions") != 0 {
+		t.Errorf("must not post a third discussion: %v", cap.methods())
+	}
+	got, ok, err := st.AlreadyPublished(context.Background(), "group/proj", 7, f.Fingerprint)
+	if err != nil || !ok {
+		t.Fatalf("AlreadyPublished: ok=%v err=%v", ok, err)
+	}
+	if got.DiscussionID != "disc-one" || got.NoteID != 1 {
+		t.Errorf("ids = %s/%d, want disc-one/1", got.DiscussionID, got.NoteID)
+	}
+}
+
+func TestPublishDryRunReconcileDoesNotCountCreate(t *testing.T) {
+	st := openStore(t)
+	f := addedFinding()
+	if _, err := st.DecideAndClaim(context.Background(), store.DecideInput{
+		ProjectPath: "group/proj", MRIID: 7, HeadSHA: "headccc", Findings: []model.Finding{f},
+	}); err != nil {
+		t.Fatalf("DecideAndClaim: %v", err)
+	}
+	called := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		t.Errorf("HTTP called in dry-run: %s %s", r.Method, r.URL.Path)
+		http.Error(w, "dry-run must not call GitLab", 500)
+	}))
+	t.Cleanup(srv.Close)
+	cfg := onPublish(t)
+	cfg.DryRun = true
+	p := NewGitLab(newClient(t, srv), st, cfg, logger())
+	out, err := p.Publish(context.Background(), baseReport(f))
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if called {
+		t.Fatal("HTTP was called")
+	}
+	if out.InlineCreated != 0 {
+		t.Errorf("dry-run reconcile must not count as create, InlineCreated=%d", out.InlineCreated)
+	}
+	if out.InlineUpdated != 1 {
+		t.Errorf("dry-run reconcile present should count as update, InlineUpdated=%d", out.InlineUpdated)
+	}
+	got, ok, err := st.AlreadyPublished(context.Background(), "group/proj", 7, f.Fingerprint)
+	if err != nil || !ok {
+		t.Fatalf("AlreadyPublished: ok=%v err=%v", ok, err)
+	}
+	if got.DiscussionID != "" || got.Status != store.StatusClaimed {
+		t.Errorf("dry-run wrote store: %+v", got)
+	}
+}
+
+func TestPublishTwelvePushIdempotency(t *testing.T) {
+	cap := &captured{}
+	st := openStore(t)
+	n := 0
+	h := muxOK(cap, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/discussions") && !strings.Contains(r.URL.Path, "/notes") {
+			n++
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(discussionJSON(fmt.Sprintf("disc-%d", n), 100+n, "ok")))
+			return true
+		}
+		return false
+	})
+	p := newPublisher(t, h, st, onPublish(t))
+	a := namedFinding("fp-A", 10)
+	b := namedFinding("fp-B", 20)
+	c := namedFinding("fp-C", 30)
+	d := namedFinding("fp-D", 50)
+
+	type push struct {
+		findings []model.Finding
+		wantPost int
+		dismiss  string
+	}
+	pushes := []push{
+		{[]model.Finding{a, b}, 2, ""},
+		{[]model.Finding{a, b}, 2, ""},
+		{[]model.Finding{namedFinding("fp-A", 40), b}, 2, ""},
+		{[]model.Finding{namedFinding("fp-A", 40), c}, 3, ""},
+		{[]model.Finding{namedFinding("fp-A", 40), c}, 3, ""},
+		{[]model.Finding{namedFinding("fp-A", 40), c, d}, 4, ""},
+		{[]model.Finding{namedFinding("fp-A", 40), c, d}, 4, ""},
+		{[]model.Finding{namedFinding("fp-A", 40), c}, 4, ""},
+		{[]model.Finding{namedFinding("fp-A", 40), c, d}, 4, ""},
+		{[]model.Finding{namedFinding("fp-A", 40), c, d}, 4, "fp-C"},
+		{[]model.Finding{namedFinding("fp-A", 40)}, 4, ""},
+		{[]model.Finding{namedFinding("fp-A", 40)}, 4, ""},
+	}
+	ctx := context.Background()
+	for i, step := range pushes {
+		if step.dismiss != "" {
+			if err := st.ConfirmDismissed(ctx, "group/proj", 7, step.dismiss); err != nil {
+				t.Fatalf("push %d ConfirmDismissed: %v", i+1, err)
+			}
+		}
+		rep := baseReport(step.findings...)
+		if _, err := p.Publish(ctx, rep); err != nil {
+			t.Fatalf("push %d: %v", i+1, err)
+		}
+		got := cap.count(http.MethodPost, "/discussions")
+		if got != step.wantPost {
+			t.Fatalf("push %d discussion POSTs = %d, want %d (%v)", i+1, got, step.wantPost, cap.methods())
+		}
+		assertLiveFindingsVisible(t, st, cap, rep, map[string]struct{}{"fp-C": {}})
+	}
+	if n := cap.count(http.MethodPost, "/discussions"); n != 4 {
+		t.Errorf("discussion POSTs = %d, want 4", n)
+	}
+	if len(cap.reqs) != 33 {
+		t.Errorf("total HTTP = %d, want 33 (%v)", len(cap.reqs), cap.methods())
+	}
+	posts := discussionCreateFingerprints(t, cap)
+	for _, fp := range []string{"fp-A", "fp-B", "fp-C", "fp-D"} {
+		if posts[fp] != 1 {
+			t.Errorf("%s discussion POSTs = %d, want 1", fp, posts[fp])
+		}
+	}
+}
+
+func discussionCreateFingerprints(t *testing.T, cap *captured) map[string]int {
+	t.Helper()
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	out := map[string]int{}
+	for i, r := range cap.reqs {
+		if r.Method != http.MethodPost || !strings.Contains(r.URL.Path, "/discussions") || strings.Contains(r.URL.Path, "/notes") {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal(cap.bodies[i], &m); err != nil {
+			t.Fatalf("discussion POST json: %v", err)
+		}
+		body, _ := m["body"].(string)
+		const prefix = "<!-- crev:fp="
+		idx := strings.Index(body, prefix)
+		if idx < 0 {
+			t.Fatalf("discussion POST missing marker: %s", body)
+		}
+		rest := body[idx+len(prefix):]
+		end := strings.Index(rest, " -->")
+		if end < 0 {
+			t.Fatalf("discussion POST malformed marker: %s", body)
+		}
+		out[rest[:end]]++
+	}
+	return out
+}
+
+func assertLiveFindingsVisible(t *testing.T, st *store.Store, cap *captured, rep *report.Report, dismissed map[string]struct{}) {
+	t.Helper()
+	note := lastSummaryBody(t, cap)
+	idx := strings.Index(strings.ToLower(note), "## not posted inline")
+	section := ""
+	if idx >= 0 {
+		section = note[idx:]
+		if end := strings.Index(section[2:], "\n## "); end >= 0 {
+			section = section[:end+2]
+		}
+	}
+	for _, f := range rep.Findings {
+		if _, skip := dismissed[f.Fingerprint]; skip {
+			row, ok, err := st.AlreadyPublished(context.Background(), rep.ProjectPath, rep.MRIID, f.Fingerprint)
+			if err == nil && ok && row.Status == store.StatusDismissed {
+				continue
+			}
+			if _, still := dismissed[f.Fingerprint]; still && ok && row.Status == store.StatusDismissed {
+				continue
+			}
+			if ok && row.Status == store.StatusDismissed {
+				continue
+			}
+		}
+		row, ok, err := st.AlreadyPublished(context.Background(), rep.ProjectPath, rep.MRIID, f.Fingerprint)
+		if err != nil {
+			t.Fatalf("AlreadyPublished %s: %v", f.Fingerprint, err)
+		}
+		if ok && row.Status == store.StatusDismissed {
+			continue
+		}
+		hasThread := ok && row.DiscussionID != "" && row.Status != store.StatusResolved && row.Status != store.StatusDismissed
+		inSummary := strings.Contains(section, f.Title)
+		if !hasThread && !inSummary {
+			t.Errorf("finding %s is invisible (store ok=%v status=%s ids=%s/%d):\n%s",
+				f.Fingerprint, ok, row.Status, row.DiscussionID, row.NoteID, note)
+		}
+	}
 }

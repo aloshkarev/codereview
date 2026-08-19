@@ -1,8 +1,10 @@
 package publish
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,5 +49,41 @@ func TestWriteArtifactsCreatesDirectoryAndFiles(t *testing.T) {
 		if len(b) == 0 {
 			t.Errorf("%s is empty", p)
 		}
+	}
+
+	cqPath := filepath.Join(dir, "cq.json")
+	raw, err := os.ReadFile(cqPath)
+	if err != nil {
+		t.Fatalf("read cq: %v", err)
+	}
+	if len(raw) == 0 || raw[0] != '[' {
+		t.Fatalf("code quality must be a JSON array, got %q", raw)
+	}
+	var issues []map[string]any
+	if err := json.Unmarshal(raw, &issues); err != nil {
+		t.Fatalf("code quality json: %v", err)
+	}
+	if len(issues) != 1 {
+		t.Fatalf("code quality issues = %d, want 1", len(issues))
+	}
+	for _, key := range []string{"description", "check_name", "fingerprint", "severity"} {
+		s, _ := issues[0][key].(string)
+		if s == "" {
+			t.Errorf("code quality %s is empty", key)
+		}
+	}
+	if issues[0]["check_name"] != "r1" {
+		t.Errorf("check_name = %v, want r1", issues[0]["check_name"])
+	}
+	if issues[0]["fingerprint"] != "fp1" {
+		t.Errorf("fingerprint = %v, want fp1", issues[0]["fingerprint"])
+	}
+
+	md, err := os.ReadFile(filepath.Join(dir, "r.md"))
+	if err != nil {
+		t.Fatalf("read markdown: %v", err)
+	}
+	if !strings.Contains(string(md), "t") || !strings.Contains(string(md), "a.go") {
+		t.Errorf("markdown missing finding: %s", md)
 	}
 }

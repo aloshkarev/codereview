@@ -20,7 +20,7 @@ func discussionPosition(rep *report.Report, f model.Finding) *gogitlab.PositionO
 		StartSHA:     gogitlab.Ptr(refs.StartSHA),
 		HeadSHA:      gogitlab.Ptr(refs.HeadSHA),
 		NewPath:      gogitlab.Ptr(f.Path),
-		OldPath:      gogitlab.Ptr(f.Path),
+		OldPath:      gogitlab.Ptr(discussionOldPath(rep, f)),
 		PositionType: gogitlab.Ptr("text"),
 	}
 	switch {
@@ -30,6 +30,15 @@ func discussionPosition(rep *report.Report, f model.Finding) *gogitlab.PositionO
 		pos.OldLine = gogitlab.Ptr(int64(f.OldLine))
 	}
 	return pos
+}
+
+func discussionOldPath(rep *report.Report, f model.Finding) string {
+	if rep != nil && rep.Change != nil {
+		if fc, ok := rep.Change.FileByNewPath(f.Path); ok && fc.OldPath != "" {
+			return fc.OldPath
+		}
+	}
+	return f.Path
 }
 
 func commitStatusState(rep *report.Report) string {

@@ -128,7 +128,7 @@ func TestSummaryBodyStartsWithMarkerAndSurfacesHonesty(t *testing.T) {
 		Stats: report.Stats{
 			AnalyzersSkipped: []string{"semgrep"},
 		},
-	})
+	}, nil)
 	if !strings.HasPrefix(strings.TrimSpace(body), SummaryMarker) {
 		t.Errorf("summary must start with %q:\n%s", SummaryMarker, body)
 	}
@@ -152,5 +152,33 @@ func TestSummaryBodyStartsWithMarkerAndSurfacesHonesty(t *testing.T) {
 	}
 	if strings.Contains(body, "%!") {
 		t.Errorf("unrendered template value:\n%s", body)
+	}
+}
+
+func TestFindingBodyFencesSnippetContainingTripleBackticks(t *testing.T) {
+	fp := "fence-fp"
+	snippet := "before\n```\ncode\n```\nafter"
+	body := FindingBody(model.Finding{
+		Severity:    model.SeverityMinor,
+		Category:    "docs",
+		Title:       "markdown fence",
+		Path:        "x.md",
+		Fingerprint: fp,
+		Evidence: []model.EvidenceSpan{{
+			Path:      "x.md",
+			StartLine: 1,
+			EndLine:   3,
+			Snippet:   snippet,
+		}},
+	})
+	if !strings.Contains(body, "before") || !strings.Contains(body, "code") || !strings.Contains(body, "after") {
+		t.Errorf("snippet content missing from body:\n%s", body)
+	}
+	if !strings.Contains(body, "````") {
+		t.Errorf("expected a fence longer than the snippet's triple backticks:\n%s", body)
+	}
+	marker := store.FingerprintMarker(fp)
+	if !strings.HasSuffix(strings.TrimSpace(body), marker) {
+		t.Errorf("body must trail with %q, got:\n%s", marker, body)
 	}
 }

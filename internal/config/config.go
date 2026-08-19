@@ -345,6 +345,11 @@ type PackConfig struct {
 // Publish is the T19 overlay. Pointers preserve omitted vs explicit zero
 // (Task 10): omitted inline/summary/commit_status are on; explicit false is
 // an operator choice. DryRun stays off unless set.
+//
+// InlineEnabled false suppresses creating and updating inline discussions.
+// It does not abandon existing threads: findings still in the report stay
+// open, findings gone from the report are still resolved, and new findings
+// are listed on the summary note.
 type Publish struct {
 	Inline       *bool     `yaml:"inline"`
 	Summary      *bool     `yaml:"summary"`
@@ -353,6 +358,10 @@ type Publish struct {
 	Artifacts    Artifacts `yaml:"artifacts"`
 }
 
+// InlineEnabled reports whether new inline discussions may be created or
+// updated. Explicit false does not abandon existing threads: gone findings
+// are still resolved; still-present findings stay open and are listed on
+// the summary note.
 func (p Publish) InlineEnabled() bool {
 	if p.Inline == nil {
 		return true

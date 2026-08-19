@@ -12,6 +12,13 @@ import (
 // SummaryMarker prefixes every summary note so updates can be identified.
 const SummaryMarker = "<!-- crev:summary -->"
 
+// PlacementMiss is a finding that did not land as an inline discussion on
+// this run. The summary note lists every one so a human still sees it.
+type PlacementMiss struct {
+	Finding model.Finding
+	Reason  string
+}
+
 // FindingBody renders one inline discussion. The fingerprint marker is the
 // trailer: after a crash, ActionReconcile recovers GitLab ids only by
 // searching for it. Evidence snippets are copied as the finding carries
@@ -43,20 +50,10 @@ func FindingBody(f model.Finding) string {
 		if path == "" {
 			path = f.Path
 		}
-		fmt.Fprintf(&b, "```%s:%d-%d\n", path, ev.StartLine, end)
-		b.WriteString(ev.Snippet)
-		if !strings.HasSuffix(ev.Snippet, "\n") {
-			b.WriteByte('\n')
-		}
-		b.WriteString("```\n\n")
+		writeFence(&b, fmt.Sprintf("%s:%d-%d", path, ev.StartLine, end), ev.Snippet)
 	}
 	if strings.TrimSpace(f.Suggestion) != "" {
-		b.WriteString("```suggestion\n")
-		b.WriteString(f.Suggestion)
-		if !strings.HasSuffix(f.Suggestion, "\n") {
-			b.WriteByte('\n')
-		}
-		b.WriteString("```\n\n")
+		writeFence(&b, "suggestion", f.Suggestion)
 	}
 	fmt.Fprintf(&b, "Confidence: %.2f\n\n", f.Confidence)
 	b.WriteString(store.FingerprintMarker(f.Fingerprint))
@@ -64,21 +61,55 @@ func FindingBody(f model.Finding) string {
 	return b.String()
 }
 
+// writeFence emits a CommonMark fenced block whose delimiter is longer than
+// any backtick run in content, so a snippet containing ``` cannot close the
+// fence early.
+func writeFence(b *strings.Builder, info, content string) {
+	fence := mdFence(content)
+	b.WriteString(fence)
+	b.WriteString(info)
+	b.WriteByte('\n')
+	b.WriteString(content)
+	if !strings.HasSuffix(content, "\n") {
+		b.WriteByte('\n')
+	}
+	b.WriteString(fence)
+	b.WriteString("\n\n")
+}
+
+func mdFence(content string) string {
+	longest := 2
+	run := 0
+	for i := 0; i < len(content); i++ {
+		if content[i] == '`' {
+			run++
+			if run > longest {
+				longest = run
+			}
+			continue
+		}
+		run = 0
+	}
+	return strings.Repeat("`", longest+1)
+}
+
 // SummaryBody starts with SummaryMarker and surfaces T16 honesty fields so a
 // half-reviewed diff cannot look like a clean success in the note a human reads.
-func SummaryBody(rep *report.Report) string {
+// When misses is nil, findings that were never inline-eligible are listed.
+// The publisher always passes the run's complete miss list, including
+// findings that were eligible but failed to land.
+func SummaryBody(rep *report.Report, misses []PlacementMiss) string {
+	if misses == nil {
+		misses = placementMissesFromReport(rep)
+	}
 	var b strings.Builder
 	b.WriteString(SummaryMarker)
 	b.WriteByte('\n')
 	b.WriteString("# crev summary\n\n")
 	counts := map[model.Severity]int{}
-	var notInline []model.Finding
 	if rep != nil {
 		for _, f := range rep.Findings {
 			counts[f.Severity]++
-			if !inlineIntended(f) {
-				notInline = append(notInline, f)
-			}
 		}
 	}
 	order := []model.Severity{
@@ -91,12 +122,21 @@ func SummaryBody(rep *report.Report) string {
 	}
 	b.WriteByte('\n')
 	b.WriteString("## Not posted inline\n\n")
-	if len(notInline) == 0 {
+	if len(misses) == 0 {
 		b.WriteString("None.\n\n")
 	} else {
-		b.WriteString("Findings that were not eligible for inline placement:\n\n")
-		for _, f := range notInline {
-			fmt.Fprintf(&b, "- `%s:%d` %s\n", f.Path, f.Line, f.Title)
+		b.WriteString("Findings that were not posted as inline discussions:\n\n")
+		for _, m := range misses {
+			f := m.Finding
+			line := f.Line
+			if line == 0 {
+				line = f.OldLine
+			}
+			reason := strings.TrimSpace(m.Reason)
+			if reason == "" {
+				reason = "not posted inline"
+			}
+			fmt.Fprintf(&b, "- `%s:%d` %s — %s\n", f.Path, line, f.Title, reason)
 		}
 		b.WriteByte('\n')
 	}
@@ -132,6 +172,20 @@ func SummaryBody(rep *report.Report) string {
 		}
 	}
 	return b.String()
+}
+
+func placementMissesFromReport(rep *report.Report) []PlacementMiss {
+	if rep == nil {
+		return nil
+	}
+	var out []PlacementMiss
+	for _, f := range rep.Findings {
+		if inlineIntended(f) {
+			continue
+		}
+		out = append(out, PlacementMiss{Finding: f, Reason: "not eligible for inline placement"})
+	}
+	return out
 }
 
 func inlineIntended(f model.Finding) bool {
