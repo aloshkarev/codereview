@@ -1,155 +1,106 @@
-# GitLab setup
+# Настройка интеграции с GitLab
 
-## Requirements
+## Системные требования
 
-crev ingest uses paginated `GET .../merge_requests/:iid/diffs`, which
-exists from **GitLab 15.7**. `crev doctor` fails `gitlab.api` when the
-instance version is older. A runtime 404 on `/diffs` after the merge
-request itself was fetched names that same 15.7 requirement instead of
-an unexplained not-found.
+Ингест данных в crev использует пагинированный эндпоинт `GET .../merge_requests/:iid/diffs`, который поддерживается начиная с **GitLab 15.7**. Команда `crev doctor` завершается с ошибкой в проверке `gitlab.api`, если версия GitLab ниже требуемой. Ошибка 404 на эндпоинте `/diffs` во время выполнения (после успешного получения самого merge request'а) явно указывает на требование версии 15.7, а не на абстрактную ошибку «не найдено».
 
-## Token
+## Токен доступа
 
-Create a project or group access token (or a bot user PAT) with scope
-**`api`**. Discussions, notes, and commit statuses all use the GitLab REST
-API. `read_api` is not enough. The token’s identity also needs permission
-to create merge-request notes and commit statuses (typically **Developer**;
-a Reporter identity with `api` still cannot post those).
+Создайте токен доступа к проекту или группе (Project/Group Access Token) либо персональный токен служебного пользователя (PAT) с областью видимости **`api`**. Создание дискуссий, заметок и выставление статусов коммитов требуют полного доступа к REST API GitLab. Области `read_api` недостаточно. Учётная запись токена также должна обладать правами на публикацию комментариев в MR и установку статусов коммитов (обычно роль **Developer**; роль Reporter даже с областью `api` не имеет права публиковать эти данные).
 
-Set the value in the environment named by `gitlab.token_env` (default
-`CREV_GITLAB_TOKEN`). The YAML file stores only that name.
+Значение токена передаётся через переменную окружения, указанную в `gitlab.token_env` (по умолчанию `CREV_GITLAB_TOKEN`). В конфигурационном YAML сохраняется только имя переменной.
 
-`gitlab.New` refuses an empty URL or an empty token. `crev doctor` fails
-`gitlab.token` when the env is unset; `gitlab.api` is SKIP without a token
-and FAIL if the token is set but `/api/v4/version` is unreachable, or if
-the instance is older than GitLab 15.7.
+Конструктор `gitlab.New` возвращает ошибку при пустом URL или токене. Команда `crev doctor` завершает проверку `gitlab.token` с ошибкой FAIL, если переменная не задана; проверка `gitlab.api` помечается как SKIP при отсутствии токена и как FAIL, если токен задан, но эндпоинт `/api/v4/version` недоступен или версия GitLab ниже 15.7.
 
-## CI job
+## Задание в GitLab CI
 
-See `deploy/gitlab-ci-template.yml`. The job runs only on
-`merge_request_event`, sets `GIT_DEPTH: 0`, and calls
+Готовый шаблон находится в `deploy/gitlab-ci-template.yml`. Задание запускается только по триггеру `merge_request_event`, выставляет `GIT_DEPTH: 0` и вызывает:
 
 ```bash
 crev review --config /work/configs/crev.yaml --project "$CI_PROJECT_PATH" --mr "$CI_MERGE_REQUEST_IID"
 ```
 
-The including project’s working directory does not contain `configs/crev.yaml`.
-The template therefore points `--config` at the file baked into the image
-and sets `CREV_GITLAB_URL: $CI_SERVER_URL`. An including project that sets
-only `CREV_GITLAB_TOKEN` and `CREV_LLM_BASE_URL` (and optionally
-`CREV_LLM_API_KEY`) gets a working review job.
+Рабочий каталог подключаемого проекта не содержит файла `configs/crev.yaml`. Поэтому шаблон указывает аргумент `--config` на файл конфигурации, встроенный в образ, и проставляет `CREV_GITLAB_URL: $CI_SERVER_URL`. Проекту, подключающему шаблон, достаточно задать переменные `CREV_GITLAB_TOKEN` и `CREV_LLM_BASE_URL` (и опционально `CREV_LLM_API_KEY`), чтобы получить полностью рабочее задание ревью.
 
-`--project` is redundant with `CI_PROJECT_PATH` (the binary already reads
-that env when the flag and `gitlab.project` are empty) but makes the job
-self-describing.
+Флаг `--project` является избыточным при наличии `CI_PROJECT_PATH` (бинарник автоматически считывает эту переменную, если флаг и `gitlab.project` пусты), но делает команду в логах более наглядной.
 
-`allow_failure: false` — the job **blocks** the pipeline on exit 1. Exit 1
-is the severity gate or a degraded/incomplete run. Do not change this in
-the template by omission; override it in the including project if you want
-a non-blocking check.
+Параметр `allow_failure: false` означает, что задание **блокирует** пайплайн при коде завершения 1. Код 1 сигнализирует о превышении порога критичности находок либо о деградированном/неполном прогоне. Не удаляйте этот параметр из шаблона; при необходимости сделайте переопределение `allow_failure: true` непосредственно в проекте.
 
-The image `ENTRYPOINT` is `/usr/local/bin/crev`. The template clears
-`entrypoint` so GitLab's shell `script` works.
+Точкой входа образа (`ENTRYPOINT`) является `/usr/local/bin/crev`. Шаблон сбрасывает параметр `entrypoint`, чтобы GitLab Runner мог исполнять скрипты оболочки `script`.
 
-Point `gitlab.url` (or `CREV_GITLAB_URL`) at the instance the job can
-reach. In GitLab CI that is usually `$CI_SERVER_URL`.
+Укажите `gitlab.url` (или переменную `CREV_GITLAB_URL`), указывающую на доступный из задания адрес GitLab (обычно `$CI_SERVER_URL`).
 
-### Artifacts
+### Артефакты
 
-Paths match `config.Default()`:
+Пути соответствуют значениям из `config.Default()`:
 
-| File | GitLab reports: key | Widget |
+| Файл | Ключ в секции reports: | Виджет в интерфейсе GitLab |
 | --- | --- | --- |
-| `gl-code-quality-report.json` | `codequality` | Rendered on Free and Premium |
-| `gl-crev-sast-report.json` | `sast` | Merge-request SAST widget is Ultimate only. Below Ultimate the file is still an artifact. |
-| `crev-report.md` | (paths only) | Download |
+| `gl-code-quality-report.json` | `codequality` | Отображается на тарифах Free и Premium |
+| `gl-crev-sast-report.json` | `sast` | Виджет SAST для merge request'ов доступен только на тарифе Ultimate. На младших тарифах файл сохраняется как обычный скачиваемый артефакт. |
+| `crev-report.md` | (только в paths) | Доступен для скачивания |
 
-This instance is EE Premium: inline discussions plus the commit status
-`crev` are the review UX. The SAST report is for download and for
-Ultimate widgets.
+Для редакции GitLab EE Premium основным интерфейсом взаимодействия являются inline-дискуссии и статус коммита `crev`. Отчёт SAST формируется для скачивания и интеграции с виджетами Ultimate.
 
-`--dry-run` / `CREV_DRY_RUN=true` writes **no** artifacts. Do not enable
-it in CI if you want the files above.
+При использовании `--dry-run` / `CREV_DRY_RUN=true` файлы артефактов **не** создаются. Не включайте этот флаг в CI, если вам нужны указанные отчёты.
 
-## SAST schema version
+## Версия схемы отчётов SAST
 
-`publish.artifacts.sast_schema_version` default is `15.2.1`. The emitter
-requires `^[0-9]+\.[0-9]+\.[0-9]+$` and a non-zero `GeneratedAt`. A
-well-shaped version does not prove the running GitLab vendors that schema.
+Значение по умолчанию для `publish.artifacts.sast_schema_version` — `15.2.1`. Генератор отчёта требует соответствия версии формату `^[0-9]+\.[0-9]+\.[0-9]+$` и наличия ненулевой метки времени `GeneratedAt`. При этом корректный формат строки не гарантирует, что работающий экземпляр GitLab поддерживает именно эту версию схемы.
 
-Confirm the **GitLab instance version** (not the schema id itself):
+Узнайте версию **самого экземпляра GitLab** (а не схемы):
 
 ```bash
 curl -sS "$CI_API_V4_URL/version"
 ```
 
-The JSON has `version` and `revision`. Look up which security-report
-schema that GitLab release vendors, and set `sast_schema_version` to
-match. `crev doctor` with a token prints `gitlab.api version … (revision)`.
+В ответе JSON содержатся поля `version` и `revision`. Проверьте, какую версию схемы security-report поддерживает данный релиз GitLab, и укажите её в `sast_schema_version`. Команда `crev doctor` при наличии токена выводит `gitlab.api version … (revision)`.
 
-If GitLab rejects the report (pipeline warning, invalid security report):
+Если GitLab отклоняет отчёт (предупреждение в пайплайне, invalid security report):
 
-1. Diff the artifact against the schema GitLab expected for that version.
-2. Change `publish.artifacts.sast_schema_version` and re-run (`crev review`
-   and `crev report FILE --format sast` both read this field).
-3. Empty `RuleID` and a non-X.Y.Z version are already rejected by crev
-   before upload.
+1. Сравните сгенерированный артефакт со схемой, ожидаемой этой версией GitLab.
+2. Измените `publish.artifacts.sast_schema_version` и перезапустите задание (команды `crev review` и `crev report FILE --format sast` обе считывают это поле).
+3. Пустые значения `RuleID` и версии не формата X.Y.Z отклоняются агентом crev ещё до выгрузки.
 
-Ingest uses paginated `GET .../merge_requests/:iid/diffs` (GitLab 15.7+
-replacement for the deprecated `/changes` endpoint, which is not paginated
-and is removed in REST API v5). A file with `collapsed: true` or
-`too_large: true` is a truncated diff: ingest hard-errors with a nil
-ChangeSet. A partial diff is not reviewed. `/diffs` has no `overflow` field
-and no `access_raw_diffs` parameter; pagination is how large merge requests
-are delivered in full.
+Ингест данных использует пагинированный запрос `GET .../merge_requests/:iid/diffs` (замена устаревшего эндпоинта `/changes` из GitLab 15.7+, который не поддерживал пагинацию и удалён в REST API v5). Файлы с атрибутами `collapsed: true` или `too_large: true` считаются обрезанными: ингест завершается жёсткой ошибкой и возвращает nil ChangeSet. Частично обрезанные диффы на ревью не отправляются. Эндпоинт `/diffs` не использует полей `overflow` и параметров `access_raw_diffs`; полная доставка больших MR осуществляется исключительно через механизм пагинации.
 
-## Webhook (`crev serve`)
+## Режим вебхуков (`crev serve`)
 
-1. `export CREV_WEBHOOK_SECRET` to a long random value. Empty is exit 2.
-2. Listen: `crev serve --config configs/crev.yaml` (default `:8080`).
-3. GitLab project → Settings → Webhooks:
+1. Экспортируйте `CREV_WEBHOOK_SECRET` со сложным случайным значением. Пустая переменная приведёт к выходу с кодом 2.
+2. Запустите сервер: `crev serve --config configs/crev.yaml` (порт по умолчанию `:8080`).
+3. В настройках проекта GitLab: Settings → Webhooks:
    - URL: `https://crev.example.com/webhook`
-   - Secret token: the same value as `CREV_WEBHOOK_SECRET`
+   - Secret token: то же значение, что и в `CREV_WEBHOOK_SECRET`
    - Trigger: **Merge request events**
-4. The process compares `X-Gitlab-Token` in constant time (SHA-256 of both
-   sides). Wrong token → 401, nothing enqueued. Body cap 1 MiB → 413.
+4. Сервер проверяет заголовок `X-Gitlab-Token` за константное время (вычисление SHA-256 с обеих сторон). Неверный токен → HTTP 401, задача в очередь не ставится. Превышение лимита тела запроса 1 МиБ → HTTP 413.
 
-Handled MR actions: `open`, `update`, `reopen` → review; `close`, `merge`
-→ `MarkClosed` + prune. Other object kinds return 200 without work. The
-HTTP handler returns before the pipeline (GitLab must not wait for the
-LLM). Full queue → 503. Duplicate `(project, iid)` while a job is running
-coalesces.
+Обрабатываемые действия MR: `open`, `update`, `reopen` → запуск ревью; `close`, `merge` → вызов `MarkClosed` и очистка (prune). Прочие типы событий возвращают HTTP 200 без выполнения работы. HTTP-обработчик отдаёт ответ до старта конвейера (GitLab не ждёт ответа LLM). Переполнение очереди → HTTP 503. Повторные события по паре `(project, iid)` во время выполнения задачи объединяются (coalesce).
 
-`GET /healthz` returns `{"version":"crev …"}`.
+Эндпоинт `GET /healthz` возвращает `{"version":"crev …"}`.
 
-Compose: `docker compose -f deploy/docker-compose.yml up`.
+Запуск через Compose: `docker compose -f deploy/docker-compose.yml up`.
 
-### Project-to-checkout mapping
+### Маппинг проектов на локальные каталоги (checkout)
 
-`crev serve` never reviews a webhook against an implicit working
-directory. Resolution, in order (`app.ResolveServeRepoRoot`):
+Сервер `crev serve` никогда не выполняет ревью вебхука в неявном рабочем каталоге. Порядок разрешения путей (`app.ResolveServeRepoRoot`):
 
-1. `server.projects[<path_with_namespace>]` — that directory.
-2. Else if `gitlab.project` equals the webhook project — `"."` (the
-   directory the process was started in). This is the single-project case.
-3. Else **refuse**. The job does not run tree-sitter, analyzers, or
-   publish findings. It logs `review refused` and posts a merge-request
-   **note** (not an inline discussion):
+1. `server.projects[<path_with_namespace>]` — указанный каталог.
+2. Иначе, если `gitlab.project` совпадает с проектом из вебхука — `"."` (каталог, в котором был запущен процесс). Это сценарий работы с единственным проектом.
+3. Иначе — **отказ в обработке (refuse)**. Задача не запускает Tree-sitter, анализаторы и публикацию находок. Сервер пишет в лог `review refused` и оставляет в merge request **комментарий-заметку** (не inline-дискуссию):
 
    `crev refused this review: no local checkout is configured for project <path>. Map it in server.projects or set gitlab.project to this repository when serving a single checkout.`
 
-The handler still returns 200 so GitLab does not retry-storm a config
-error.
+Обработчик вебхука всё равно возвращает HTTP 200, чтобы GitLab не начинал лавинообразные повторные отправки из-за ошибки конфигурации.
 
-Single project:
+Конфигурация для одного проекта:
 
 ```yaml
 gitlab:
-  project: group/myproject   # must match the webhook path_with_namespace
-# start crev serve inside that checkout; no server.projects entry
+  project: group/myproject   # должно совпадать с path_with_namespace из вебхука
+# запускайте crev serve внутри этого каталога; секция server.projects не требуется
 ```
 
-Several projects:
+Конфигурация для нескольких проектов:
 
 ```yaml
 server:
@@ -158,32 +109,19 @@ server:
     group/two: /srv/crev/two
 ```
 
-The mapped path is `Stat`'d at job time. A missing directory refuses the
-same way. Cloning HEAD with the GitLab token is not implemented.
+Каталог проверяется вызовом `Stat` в момент выполнения задачи. Отсутствующий каталог отклоняется аналогичным образом. Клонирование HEAD по токену GitLab в текущей версии не реализовано.
 
-Keep checkouts current yourself (git fetch in those directories). A stale
-tree is reviewed as-is.
+Поддерживайте актуальность рабочих копий самостоятельно (выполняя `git fetch` в этих каталогах). Необновлённое дерево анализируется в том состоянии, в котором находится на диске.
 
-### job_timeout versus the pass budget
+### Соотношение job_timeout и бюджета времени на проходы
 
-Default `server.job_timeout` is **10 minutes**. Worst-case review work at
-default caps is about **62.5 minutes**. A timeout aborts before publish.
-Startup logs a warning when the timeout is below that budget. Raise
-`job_timeout` for large merge requests; leaving it at 10m is a hang-kill
-for a wedged LLM, not a promise that every pass finishes.
+Значение по умолчанию для `server.job_timeout` составляет **10 минут**. Худшее время полного ревью при дефолтных лимитах составляет около **62.5 минут**. Срабатывание таймаута прерывает задачу до этапа публикации. При старте выводится предупреждение, если таймаут меньше расчётного бюджета. Увеличьте `job_timeout` для крупных merge request'ов; дефолтные 10 минут предназначены для аварийного завершения зависших вызовов LLM, а не гарантией завершения всех проходов.
 
-## Limitations
+## Ограничения
 
-- **Path rename.** Fingerprints include path. Renaming a file produces a
-  new fingerprint, so the next publish posts a new inline comment and
-  resolves the old discussion. Line shifts on the same path do not.
-- **`job_timeout` versus the pass budget** is documented above. The
-  default 10 minutes is a hang-kill; the worst-case pass budget is about
-  62.5 minutes. Startup warns when the timeout is below that budget.
+- **Переименование файлов.** Фингерпринты включают в себя путь к файлу. Переименование файла порождает новый фингерпринт, поэтому при следующей публикации создаётся новый inline-комментарий, а старый тред закрывается (resolve). Смещение строк в рамках одного пути к пересозданию не приводит.
+- **Соотношение `job_timeout` и бюджета проходов** описано выше. Дефолтные 10 минут служат страховкой от зависаний; худшее время прогона составляет ~62.5 минут. При старте выводится соответствующее предупреждение.
 
-## Commit status
+## Статус коммита
 
-Name: `crev`. State `failed` when `report.GateFailed` (severity gate or,
-by default, degraded). Description includes finding count, passes
-completed/planned, and `incomplete` / `degraded` prefixes. Max 255
-characters.
+Имя статуса: `crev`. Состояние `failed`, если установлен флаг `report.GateFailed` (превышен порог критичности либо, по умолчанию, прогон деградировал). Описание статуса включает число находок, количество выполненных/запланированных проходов и префиксы `incomplete` / `degraded`. Длина строки ограничена 255 символами.

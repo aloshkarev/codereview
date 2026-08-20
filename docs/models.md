@@ -1,121 +1,76 @@
-# Models
+# Модели (Models)
 
-crev talks to an OpenAI-compatible Chat Completions endpoint (`llm.base_url`,
-typically vLLM). Role profiles live under `llm.roles`. Temperature 0 and a
-fixed seed (default 1) keep a given prompt byte-stable on a deterministic
-backend.
+`crev` взаимодействует с эндпоинтом Chat Completions, совместимым с API OpenAI (`llm.base_url`, обычно под управлением vLLM). Профили ролей настраиваются в секции `llm.roles`. Нулевая температура (`temperature: 0`) и фиксированный seed (по умолчанию 1) обеспечивают побайтовую воспроизводимость ответов для одного и того же промпта на детерминированном бэкенде.
 
-There is no evaluation corpus. The assignments below are starting points
-for local models in the size class the default config already names, not
-measured quality.
+Оценочный датасет (evaluation corpus) пока отсутствует. Приведённые ниже рекомендации по распределению моделей являются отправной точкой для локальных моделей тех классов размеров, которые уже указаны в стандартной конфигурации, а не результатом формальных бенчмарков.
 
-## Structured-output tiers (as implemented)
+## Уровни структурированного вывода (в текущей реализации)
 
-`internal/llm` walks tiers from `llm.structured_output` until one is
-accepted or `extract` runs. Successful completions increment
-`Usage.CompletionsByTier`.
+Пакет `internal/llm` перебирает уровни, начиная со значения `llm.structured_output`, пока один из них не будет принят сервером или пока не выполнится режим `extract`. Успешные генерации инкрементируют счётчик `Usage.CompletionsByTier`.
 
-| Config value / tier | Wire format | When |
+| Значение в конфиге / уровень | Сетевой формат (Wire format) | Когда используется |
 | --- | --- | --- |
-| `json_schema` (default start) | `response_format.type=json_schema` with `strict: true` | OpenAI-style servers. |
-| `vllm_structured_outputs` | top-level `structured_outputs.json` (the schema) | vLLM extra body; `guided_*` was removed in vLLM 0.12.0 and is not sent. |
-| `none` as **starting** mode | neither field | Skip constrained tiers; go straight to extract. |
-| `extract` (always last) | unconstrained completion; JSON parsed out of the text | Used when constrained tiers are unsupported or when start is `none`. Schema is still validated client-side. |
+| `json_schema` (старт по умолчанию) | `response_format.type=json_schema` с параметром `strict: true` | Серверы со стандартным API OpenAI. |
+| `vllm_structured_outputs` | Поле верхнего уровня `structured_outputs.json` (схема) | Дополнительное тело запроса vLLM; параметры `guided_*` были удалены в vLLM 0.12.0 и не отправляются. |
+| `none` как **начальный** режим | Ни одно из указанных полей не передаётся | Пропуск уровней со строгими ограничениями; прямой переход к извлечению (extract). |
+| `extract` (всегда последний уровень) | Генерация без ограничений; JSON извлекается парсером из текста ответа | Используется, если уровни со строгими ограничениями не поддерживаются или если режим старта установлен в `none`. Валидация схемы по-прежнему выполняется на стороне клиента. |
 
-Fallback rules:
+Правила переключения (fallback):
 
-- HTTP **unknown parameter** for `response_format` / `structured_outputs`
-  (or equivalent) marks that tier failed for the process and tries the
-  next tier, including extract.
-- HTTP **400/422 schema compilation** (the server understood the field
-  and rejected the schema) **does not** fall through. The call fails
-  closed so a bad schema cannot silently become free-form text.
-- If start is `json_schema` and the server supports none of the
-  constrained fields, the client still attempts **extract**. If extract
-  cannot parse/validate JSON, the `Complete` call fails; the review pass
-  records `schema_invalid` / `error` and the run is degraded, not a
-  clean empty review.
-- `structured_output: none` never sends the constrained fields. There is
-  no retry of json_schema after that.
+- Ошибка HTTP **«unknown parameter»** для `response_format` / `structured_outputs` (или аналогичная) помечает данный уровень как неподдерживаемый для всего процесса и инициирует пробу следующего уровня, вплоть до extract.
+- Ошибки HTTP **400/422 при компиляции схемы** (когда сервер понял поле, но отклонил саму схему) **не приводят** к переключению на следующий уровень. Запрос завершается ошибкой (fail-closed), чтобы некорректная схема не превратилась незаметно в неконтролируемый свободный текст.
+- Если начальным режимом был `json_schema`, а сервер не поддерживает ни один из форматов структурирования, клиент пытается применить режим **extract**. Если в режиме extract не удаётся распарсить или валидировать JSON, вызов `Complete` завершается ошибкой; проход ревью фиксирует статус `schema_invalid` / `error`, а прогон помечается как деградированный, а не как чистое ревью без замечаний.
+- Значение `structured_output: none` никогда не отправляет поля структурирования. Повторных попыток вызова с `json_schema` после этого не происходит.
 
-`TierExtract` findings get `review.verify.unconstrained_floor` (default
-0.8) on top of `min_confidence`. Set the floor to `0` to disable that
-extra gate.
+Находки, полученные на уровне `TierExtract`, проходят проверку по дополнительному порогу `review.verify.unconstrained_floor` (по умолчанию 0.8) сверх базового `min_confidence`. Установите этот порог в `0`, чтобы отключить дополнительную фильтрацию.
 
-Client HTTP: `max_retries` default 2. First unreachable dial
-circuit-breaks. 408 is not retried. 5xx/429 after connect still retry.
+Параметры HTTP-клиента: `max_retries` по умолчанию 2. Первая неудачная попытка подключения размыкает цепь (circuit-break). Ошибка HTTP 408 не повторяется. Ошибки 5xx и 429 после успешного соединения обрабатываются повторными попытками.
 
-## Role-to-model assignment
+## Распределение моделей по ролям
 
-Default model for every role in `config.Default()` is
-`Qwen2.5-Coder-14B-Instruct`. Replace the `model:` strings with whatever
-vLLM is serving (`GET {base_url}/models`).
+Моделью по умолчанию для всех ролей в `config.Default()` является `Qwen2.5-Coder-14B-Instruct`. Замените строки `model:` на имена моделей, развёрнутых в вашем экземпляре vLLM (`GET {base_url}/models`).
 
-Suggested splits when you have more than one local model. These are
-operator choices, not benchmark winners.
+Ниже приведены рекомендуемые схемы разделения ролей при наличии нескольких локальных моделей. Это практические варианты конфигурации, а не результаты замеров производительности.
 
-### GLM 5.2 (one model for all roles)
+### GLM 5.2 (одна модель для всех ролей)
 
-Use the same served name for every role. Keep `temperature: 0` and
-`seed: 1`. Start with `structured_output: json_schema`; if GLM's
-OpenAI layer rejects `json_schema`, the client falls through to
-`vllm_structured_outputs` then extract.
+Укажите одинаковое имя модели для всех ролей. Сохраняйте `temperature: 0` и `seed: 1`. Начните с `structured_output: json_schema`; если OpenAI-прослойка GLM отклонит `json_schema`, клиент автоматически переключится на `vllm_structured_outputs`, а затем на extract.
 
-Give `review` and `architecture` the larger `max_tokens` (4096);
-`triage` can stay at 1024; `critic` and `summary` at 2048.
+Для ролей `review` и `architecture` выделите больший лимит `max_tokens` (4096); для `triage` достаточно 1024; для `critic` и `summary` — 2048.
 
-### Qwen3 8B–27B on vLLM
+### Qwen3 8B–27B под vLLM
 
-| Role | Size | Why |
+| Роль | Размер | Обоснование |
 | --- | --- | --- |
-| `triage` | 8B | Cheap, bounded JSON, high volume. |
-| `review` | 14B–27B | Main findings. |
-| `critic` | 14B–27B, **not the same replica if you can avoid it** | Adversarial; a copy of the reviewer is weaker but still useful. |
-| `architecture` | 14B–27B | One pass per MR, needs callers from the index. |
-| `summary` | 8B | Short prose; `summary_llm: false` skips this call. |
+| `triage` | 8B | Быстрая, ограниченный JSON, большой объём вызовов. |
+| `review` | 14B–27B | Основной анализ и генерация находок. |
+| `critic` | 14B–27B, **желательно на отдельной реплике** | Состязательная критика; копия той же модели работает слабее отдельного инстанса, но всё равно полезна. |
+| `architecture` | 14B–27B | Один проход на MR, требует анализа вызывающих функций из индекса. |
+| `summary` | 8B | Краткий связный текст; при `summary_llm: false` этот вызов полностью пропускается. |
 
-vLLM: start at `json_schema`. Recent vLLM accepts it; older builds
-unknown-parameter into `structured_outputs.json`. Do not set
-`guided_json`.
+vLLM: начните с `json_schema`. Свежие версии vLLM поддерживают этот параметр; более старые сборки возвращают unknown-parameter и переключаются на `structured_outputs.json`. Не используйте устаревший параметр `guided_json`.
 
-### DeepSeek 4 on vLLM
+### DeepSeek 4 под vLLM
 
-Same role table as Qwen3. If the server only returns unconstrained JSON,
-set `llm.structured_output: none` so you do not spend two failing
-constrained round-trips per call, and raise `review.verify.unconstrained_floor`
-(or `review.min_confidence`) rather than pretending the output was
-schema-bound.
+Та же таблица ролей, что и для Qwen3. Если сервер отдаёт только неструктурированный JSON, укажите `llm.structured_output: none`, чтобы не тратить время на два заведомо неудачных сетевых запроса на каждый вызов, и повысьте `review.verify.unconstrained_floor` (или `review.min_confidence`) вместо имитации строгой валидации схемы.
 
-## Tuning false positives versus recall
+## Настройка баланса ложных срабатываний и полноты (False Positives vs Recall)
 
-There is no measured operating point. Change one knob at a time.
+Готовых эталонных рабочих точек нет. Регулируйте параметры по одному за раз.
 
-Too many findings (noise):
+Слишком много находок (шум):
 
-1. Raise `review.min_confidence` (default 0.6) or `CREV_REVIEW_MIN_CONFIDENCE`.
-2. Leave `review.critic_enabled: true`. Set `review.verify.keep_on_unusable: false`
-   only if you prefer dropping findings when the critic is down (that
-   also marks degraded unless the critic actually runs).
-3. Raise `review.verify.unconstrained_floor` if logs show `tier=extract`.
-4. Cap with `review.max_findings_total` / `max_findings_per_file` (this
-   withholds verified findings; Markdown/SAST say so).
-5. Disable a noisy class: `review.triage.classes.performance.enabled: false`
-   or `review.packs.performance.enabled: false` (these are not the same;
-   see [configuration.md](configuration.md)).
+1. Увеличьте `review.min_confidence` (по умолчанию 0.6) или переменную `CREV_REVIEW_MIN_CONFIDENCE`.
+2. Оставьте включённым `review.critic_enabled: true`. Устанавливайте `review.verify.keep_on_unusable: false` только в том случае, если вы предпочитаете отбрасывать находки при недоступности критика (это также пометит прогон как деградированный, если критик не отработал штатно).
+3. Увеличьте `review.verify.unconstrained_floor`, если в логах фиксируется `tier=extract`.
+4. Ограничьте число находок через `review.max_findings_total` / `max_findings_per_file` (это отсечёт лишние верифицированные находки, о чём будет сообщено в Markdown и SAST).
+5. Отключите шумный класс риска: `review.triage.classes.performance.enabled: false` или `review.packs.performance.enabled: false` (это разные настройки; см. [configuration.md](configuration.md)).
 
-Too few findings (misses):
+Слишком мало находок (пропуски):
 
-1. Lower `review.min_confidence` (explicit `0` on the verify overlay is
-   a real floor of zero, not “use the default”).
-2. Do not disable the critic until you have looked at refute reasons;
-   `critic_enabled: false` increases recall and noise together.
-3. `consult_model: false` on triage is deterministic and will miss the
-   uncertain-class path (error-handling present-but-not-swallowed,
-   exported bodies with callers).
-4. Check doctor/logs: skipped analyzers, `TierExtract`, degraded critic,
-   `max_files_reviewed` / `max_hunk_lines` cuts, and `max_passes` drops
-   (visible in Markdown, not a failed gate).
+1. Снизьте `review.min_confidence` (явный `0` в секции verify задаёт настоящий нулевой порог, а не «значение по умолчанию»).
+2. Не отключайте критика, не изучив причины его опровержений; параметр `critic_enabled: false` повышает полноту одновременно с ростом шума.
+3. Значение `consult_model: false` на этапе triage оставляет только детерминированные проверки и пропускает ситуации неопределённых классов (например, обработка ошибок присутствует, но не подавляется полностью; экспортированные функции с вызывающими контекстами).
+4. Проверьте вывод doctor и логи: пропущенные анализаторы, использование `TierExtract`, деградация критика, отсечения по `max_files_reviewed` / `max_hunk_lines` и лимитам `max_passes` (отображаются в Markdown-отчёте и не являются ошибкой порога блокировки).
 
-`fail_on` (default `critical`) is the CI/commit gate, not a filter on
-what is published. Published findings can be below the gate; the job
-still exits 0 if the run is complete and not degraded.
+Параметр `fail_on` (по умолчанию `critical`) является порогом блокировки пайплайна CI/статуса коммита, а не фильтром публикуемых находок. Опубликованные находки могут иметь критичность ниже этого порога; при этом задание завершается с кодом 0, если прогон был полным и не деградировал.

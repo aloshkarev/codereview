@@ -1,125 +1,85 @@
 # crev
 
-`crev` is an AI code-review agent for GitLab merge requests. It runs local
-static analyzers, asks a local OpenAI-compatible LLM (typically vLLM) to
-review the diff under embedded rule packs, verifies those findings, and
-publishes them as inline discussions, a summary note, a commit status named
-`crev`, and GitLab CI artifacts.
+`crev` — это агент ИИ-код-ревью для merge request'ов в GitLab. Он запускает локальные статические анализаторы, запрашивает ревью диффа у локальной OpenAI-совместимой LLM (обычно vLLM) с использованием встроенных пакетов правил (rule packs), верифицирует полученные находки и публикует их в виде inline-дискуссий, итоговой заметки (summary note), статуса коммита с именем `crev` и артефактов GitLab CI.
 
-It is meant to run next to the GitLab instance, not as a SaaS. Small local
-models are usable because the quality mechanism is in the pipeline, not in
-the model: every LLM finding has to quote the diff, an adversarial critic
-can drop it, analyzer duplicates are collapsed, and low-confidence items
-are gated. That is a design, not a measured result. There is no evaluation
-corpus yet; that work was deferred. Do not read the rest of this document
-as a claim about precision or recall.
+Агент предназначен для развёртывания рядом с экземпляром GitLab, а не в виде SaaS. Использование небольших локальных моделей возможно благодаря тому, что механизм обеспечения качества заложен в самом конвейере (pipeline), а не в модели: каждая находка LLM обязана цитировать дифф, состязательный критик (adversarial critic) может отклонить её, дубликаты анализаторов схлопываются, а элементы с низкой степенью уверенности отсекаются порогами. Это архитектурный дизайн, а не измеренный результат. Оценочный датасет (evaluation corpus) пока отсутствует — эта работа была отложена. Не воспринимайте дальнейший текст как утверждение о гарантированной точности (precision) или полноте (recall).
 
-## Pipeline
+## Конвейер (Pipeline)
 
-The order actually implemented (`internal/app.Review`):
+Фактически реализованный порядок выполнения (`internal/app.Review`):
 
 ```
 ingest → analyzers → index → triage → review → architecture → verify → aggregate → publish
 ```
 
-| Stage | What it does |
+| Этап | Назначение |
 | --- | --- |
-| ingest | GitLab merge-request diff (`--mr`) or local `git diff A..B` (`--diff`). `GET .../diffs` is paginated. A file with `collapsed` or `too_large` is refused: a partial diff is not reviewed. |
-| analyzers | Optional configured tools. A missing binary is a skip. An empty language list on the diff skips every analyzer (`no matching language`). |
-| index | Tree-sitter definitions for the checkout (callers, impact, enclosing definition). |
-| triage | Which (hunk, risk class) pairs become review passes. Rules first; the cheap model only for uncertain classes unless `consult_model` is false. |
-| review | Bounded LLM passes (default concurrency 2, 90s each). Empty findings from a pass is success. |
-| architecture | One pass per merge request, before verify, so its findings are grounded. |
-| verify | Deterministic grounding, optional critic, linter dedup, confidence floors. |
-| aggregate | Rank, cap, summary. Copies degraded/incomplete onto the report. |
-| publish | Artifacts always (unless `--dry-run`). GitLab inline/summary/status only for `--mr`. |
+| ingest | Получение диффа merge request'а GitLab (`--mr`) или локального диапазона `git diff A..B` (`--diff`). Запрос `GET .../diffs` пагинируется. Файлы с флагами `collapsed` или `too_large` отклоняются: частичный дифф на ревью не отправляется. |
+| analyzers | Опциональные настроенные инструменты. Отсутствие исполняемого файла считается пропуском (skip). Пустой список языков в диффе пропускает все анализаторы (`no matching language`). |
+| index | Извлечение определений через Tree-sitter для рабочей копии (вызывающие функции, влияние, объемлющие определения). |
+| triage | Определение пар (hunk, risk class), которые станут проходами ревью. Сначала применяются правила; дешёвая модель привлекается только для неопределённых классов, если не задано `consult_model: false`. |
+| review | Ограниченные по числу и времени проходы LLM (по умолчанию параллельность 2, таймаут 90 с на проход). Отсутствие находок в проходе считается успешным результатом. |
+| architecture | Один проход на merge request перед этапом верификации, чтобы его находки прошли проверку привязки к коду (grounding). |
+| verify | Детерминированная привязка к коду (grounding), опциональный критик, дедупликация с линтерами, пороги уверенности. |
+| aggregate | Ранжирование, ограничение лимитами (capping), формирование сводки. Перенос статусов degraded/incomplete в отчёт. |
+| publish | Всегда формирует артефакты (кроме `--dry-run`). Публикация в GitLab (inline-комментарии/сводка/статус) выполняется только для `--mr`. |
 
-`--diff` never talks to GitLab. `--mr` GETs the merge request even with `--dry-run`; dry-run skips the store, artifact writes, and publish HTTP.
+Флаг `--diff` никогда не обращается к GitLab. Флаг `--mr` выполняет GET-запрос merge request'а даже при `--dry-run`; режим dry-run отключает запись в базу данных состояния (store), запись артефактов на диск и HTTP-запросы публикации.
 
-## Quality mechanism
+## Механизм контроля качества
 
-Four checks sit between a model completion and a published finding. They
-are why a 14B coder model is in the default config; they are not a
-substitute for an eval.
+Между генерацией ответа моделью и публикацией находки выполняются четыре проверки. Именно они позволяют использовать модель класса 14B coder в конфигурации по умолчанию; при этом они не заменяют собой полноценное тестирование на датасетах.
 
-1. **Grounding.** A finding must quote a compact span of the cited range
-   (changed line for most packs). Hallucinated snippets that do not appear
-   in that range are dropped. Residual: a short quote of a real added line
-   can still survive.
-2. **Adversarial critic.** Role `critic` tries to refute survivors. A
-   usable refute (with a counter-span) drops the finding. If the critic is
-   unusable or down, the default is to keep the finding and mark the run
-   **degraded** (`keep_on_unusable` omitted/true). `critic_enabled: false`
-   skips this step.
-3. **Deduplication.** Analyzer and LLM findings that match by fingerprint,
-   or by proximity plus claim, collapse. The LLM finding is kept when it
-   adds a well-formed distinct CWE or structurally extra spans.
-4. **Confidence gating.** Pack, `review.min_confidence` (default 0.6), and
-   optional `review.verify.min_confidence`. Findings produced without a
-   constrained JSON schema (`TierExtract`) get an extra floor of 0.8
-   unless `unconstrained_floor` is set. Non-fresh context never raises
-   confidence or severity.
+1. **Привязка к коду (Grounding).** Находка обязана цитировать компактный фрагмент из указанного диапазона (для большинства пакетов правил — из изменённой строки). Галлюцинированные сниппеты, отсутствующие в этом диапазоне, отбрасываются. Остаточное ограничение: короткая цитата из реально добавленной строки всё ещё может пройти проверку.
+2. **Состязательный критик (Adversarial critic).** Роль `critic` пытается опровергнуть прошедшие проверку находки. Корректное опровержение (содержащее контр-сниппет) приводит к отбрасыванию находки. Если критик недоступен или вернул некорректный ответ, по умолчанию находка сохраняется, а прогон помечается как **деградированный** (`keep_on_unusable` опущено или `true`). Значение `critic_enabled: false` полностью пропускает этот шаг.
+3. **Дедупликация.** Находки анализаторов и LLM, совпадающие по фингерпринту либо по близости расположения и сути утверждения, объединяются. Находка LLM сохраняется, если она добавляет корректно сформированный отдельный идентификатор CWE или структурно дополнительные диапазоны кода.
+4. **Фильтрация по уверенности (Confidence gating).** Задаётся пакетом правил, параметром `review.min_confidence` (по умолчанию 0.6) и опциональным `review.verify.min_confidence`. Находки, полученные без строгой схемы JSON (`TierExtract`), получают дополнительный минимальный порог 0.8, если не задан `unconstrained_floor`. Несвежий контекст (non-fresh context) никогда не повышает уровень уверенности или критичности.
 
-A run that reviewed only part of the planned work is honest about it:
+Прогон, в котором была проанализирована только часть запланированного объёма, честно сообщает об этом:
 
-- **Incomplete** means planned passes > 0 and completed == 0.
-- **Degraded** means triage, review, verify, architecture, a required
-  analyzer, or incompleteness failed open.
-- Both set `report.Degraded` / `report.Incomplete` as applicable. Markdown
-  gets an `## Incomplete review` banner; Code Quality and SAST include a
-  synthetic `crev.review.incomplete` item. The process exits **1**.
-- A complete run with no findings exits **0**, including `--fail-on info`.
-  An empty report is below every severity gate.
+- **Incomplete (Неполный)** означает, что запланировано проходов > 0, а завершено == 0.
+- **Degraded (Деградированный)** означает, что этапы triage, review, verify, architecture, обязательный анализатор завершились с ошибкой либо произошла неполнота анализа, но процесс продолжил работу (fail-open).
+- В обоих случаях выставляются флаги `report.Degraded` / `report.Incomplete`. В Markdown добавляется баннер `## Incomplete review`; в отчёты Code Quality и SAST добавляется синтетический элемент `crev.review.incomplete`. Процесс завершается с кодом **1**.
+- Полный прогон без находок завершается с кодом **0**, включая режим `--fail-on info`. Пустой отчёт находится ниже любого порога критичности.
 
-## Requirements
+## Требования
 
-- Go 1.26, `CGO_ENABLED=1` (tree-sitter grammars are C).
-- GitLab **15.7 or newer** for merge-request ingest (`GET .../diffs`).
-  `crev doctor` reports the requirement against an older instance.
-- A configuration file. `config.Load` always requires `llm.base_url` (an
-  absolute `http` or `https` URL). `gitlab.url` may be empty for a local
-  `--diff` run; `--mr` requires it.
-- Secrets are environment variables named by the config, never stored in YAML.
+- Go 1.26, `CGO_ENABLED=1` (грамматики Tree-sitter написаны на C).
+- GitLab **15.7 или новее** для получения диффов merge request'ов (`GET .../diffs`). Команда `crev doctor` сообщит о несовместимости при подключении к более старой версии.
+- Файл конфигурации. Функция `config.Load` всегда требует наличия `llm.base_url` (абсолютный URL с протоколом `http` или `https`). Поле `gitlab.url` может быть пустым при локальном запуске с `--diff`; для `--mr` оно обязательно.
+- Секреты передаются через переменные окружения, имена которых указаны в конфигурации, и никогда не хранятся в YAML.
 
-## Install
+## Установка и сборка
 
 ```bash
-make build    # writes bin/crev
+make build    # собирает бинарный файл bin/crev
 make test
 make image    # docker build -f deploy/Dockerfile -t crev:dev
 ```
 
-`crev version` prints `crev <version> (<commit>)`. Unstamped builds are
-`crev 0.1.0-dev (unknown)`.
+Команда `crev version` выводит строку вида `crev <version> (<commit>)`. Сборки без проставленных меток выводят `crev 0.1.0-dev (unknown)`.
 
-## Commands
+## Команды
 
-| Command | Purpose |
+| Команда | Назначение |
 | --- | --- |
-| `crev version` | Version string. |
-| `crev review --mr IID` | Review a GitLab merge request and publish. |
-| `crev review --diff A..B` | Review a local two-dot git range. Writes artifacts; no GitLab. |
-| `crev doctor` | Probe config, analyzers, LLM, GitLab token/API, store, tree-sitter, enabled MCP. Exit 1 if a required check fails. Optional analyzers and MCP are SKIP, not FAIL. |
-| `crev report FILE --format markdown\|codequality\|sast` | Re-render a stored JSON report. |
-| `crev serve` | GitLab webhook listener (`POST /webhook`, `GET /healthz`). |
-| `crev completion` | Cobra-generated shell completion. |
+| `crev version` | Вывод информации о версии. |
+| `crev review --mr IID` | Провести ревью merge request'а в GitLab и опубликовать результаты. |
+| `crev review --diff A..B` | Провести локальное ревью диапазона git (two-dot). Записывает артефакты; к GitLab не обращается. |
+| `crev doctor` | Проверка конфигурации, анализаторов, LLM, токена/API GitLab, хранилища, Tree-sitter, активных MCP-провайдеров. Завершается с кодом 1 при ошибке обязательной проверки. Опциональные анализаторы и MCP помечаются как SKIP, а не FAIL. |
+| `crev report FILE --format markdown\|codequality\|sast` | Повторный рендеринг сохранённого JSON-отчёта в выбранный формат. |
+| `crev serve` | Режим сервера вебхуков GitLab (`POST /webhook`, `GET /healthz`). |
+| `crev completion` | Генерация автодополнения для командных оболочек (Cobra). |
 
-Global flags: `--config` (default `configs/crev.yaml`), `--log-level`
-(`debug`, `info`, `warn`, `error`; default from `log.level`).
+Глобальные флаги: `--config` (по умолчанию `configs/crev.yaml`), `--log-level` (`debug`, `info`, `warn`, `error`; значение по умолчанию берётся из `log.level`).
 
-`crev review` flags: `--project`, `--mr`, `--diff`, `--repo` (default `.`),
-`--dry-run`, `--format` (`text`, `json`, `markdown`; default `text`),
-`--out`, `--fail-on` (`none`, `info`, `minor`, `major`, `critical`,
-`blocker`; default from config). `--mr` and `--diff` are mutually
-exclusive; omitting both is exit 2.
+Флаги `crev review`: `--project`, `--mr`, `--diff`, `--repo` (по умолчанию `.`), `--dry-run`, `--format` (`text`, `json`, `markdown`; по умолчанию `text`), `--out`, `--fail-on` (`none`, `info`, `minor`, `major`, `critical`, `blocker`; по умолчанию из конфигурации). Флаги `--mr` и `--diff` взаимоисключающие; если не указан ни один из них, команда завершается с кодом 2.
 
-`crev serve` flags: `--addr`, `--workers`, `--queue-size` (override
-config). Refuses to start if the webhook secret env is empty (exit 2).
+Флаги `crev serve`: `--addr`, `--workers`, `--queue-size` (переопределяют значения из конфигурации). Сервер откажется запускаться, если переменная окружения с секретом вебхука пуста (код возврата 2).
 
-## Quick start (local review)
+## Быстрый старт (локальное ревью)
 
-From a git checkout, with `configs/crev.yaml` pointing `llm.base_url` at a
-reachable OpenAI-compatible endpoint:
+В каталоге git-репозитория, имея файл `configs/crev.yaml`, в котором `llm.base_url` указывает на доступный OpenAI-совместимый эндпоинт:
 
 ```bash
 make build
@@ -127,23 +87,17 @@ make build
 ./bin/crev review --diff HEAD~1..HEAD --repo . --format markdown
 ```
 
-`gitlab.url` is not required for `--diff`. `llm.base_url` is required.
-If the LLM is down, planned passes that were scheduled fail open: the report
-is marked incomplete/degraded, artifacts are written, and the process exits 1.
-A diff with no reviewable hunks is a complete empty report (exit 0) even if
-vLLM is unreachable — nothing was planned, so nothing failed.
+Для `--diff` параметр `gitlab.url` не требуется. Параметр `llm.base_url` обязателен. Если LLM недоступна, запланированные проходы завершаются по принципу fail-open: отчёт помечается как incomplete/degraded, артефакты записываются на диск, а процесс завершается с кодом 1. Дифф без доступных для ревью фрагментов (hunks) формирует полный пустой отчёт (код 0) даже при недоступности vLLM — так как ничего не планировалось, ошибок не возникло.
 
-`--dry-run` runs the same pipeline and writes nothing (no store, no
-artifacts, no publish HTTP). `--diff` never opens the store; a non-dry
-`--diff` still writes the three artifact files.
+Режим `--dry-run` выполняет весь конвейер, но ничего не записывает (хранилище не изменяется, артефакты не создаются, HTTP-запросы публикации не отправляются). Режим `--diff` никогда не открывает базу данных хранилища; при этом обычный (не dry-run) `--diff` записывает все три файла артефактов.
 
-Artifacts written for a non-dry `--diff` (defaults):
+Артефакты, создаваемые при обычном запуске `--diff` (по умолчанию):
 
 - `crev-report.md`
 - `gl-code-quality-report.json`
 - `gl-crev-sast-report.json`
 
-## CI usage
+## Использование в GitLab CI
 
 ```yaml
 include:
@@ -154,64 +108,41 @@ variables:
   CREV_IMAGE: registry.example.com/crev:dev
 ```
 
-The template defines `crev_review`, merge-request pipelines only,
-`GIT_DEPTH: 0`, `allow_failure: false`. It passes
-`--config /work/configs/crev.yaml` (baked into the image) and sets
-`CREV_GITLAB_URL` from `$CI_SERVER_URL`. Set `CREV_GITLAB_TOKEN` (api
-scope; the token identity needs permission to create MR notes and commit
-statuses, typically Developer) and point `CREV_LLM_BASE_URL` at vLLM. See
-[docs/gitlab-setup.md](docs/gitlab-setup.md).
+Шаблон определяет задание `crev_review`, запускаемое только для пайплайнов merge request'ов, с параметрами `GIT_DEPTH: 0` и `allow_failure: false`. Оно передаёт аргумент `--config /work/configs/crev.yaml` (встроенный в образ) и устанавливает `CREV_GITLAB_URL` из `$CI_SERVER_URL`. Задайте переменную `CREV_GITLAB_TOKEN` (с областью видимости `api`; учётная запись токена должна иметь права на создание заметок к MR и установку статусов коммитов, обычно роль Developer) и укажите `CREV_LLM_BASE_URL`, указывающий на vLLM. Подробнее см. в [docs/gitlab-setup.md](docs/gitlab-setup.md).
 
-## Webhook usage
+## Использование вебхуков (Webhook)
 
 ```bash
-export CREV_WEBHOOK_SECRET=...   # required, empty is exit 2
-export CREV_GITLAB_TOKEN=...     # api scope
+export CREV_WEBHOOK_SECRET=...   # обязательно, если пусто — код возврата 2
+export CREV_GITLAB_TOKEN=...     # область видимости api
 ./bin/crev serve --config configs/crev.yaml
 ```
 
-GitLab → project webhook → `http://crev-host:8080/webhook`, trigger
-Merge request events, secret token = `CREV_WEBHOOK_SECRET`. Actions
-`open`, `update`, `reopen` enqueue a review; `close` and `merge` mark
-the store row closed. The handler returns before the pipeline runs.
+В интерфейсе GitLab: проект → Webhooks → URL: `http://crev-host:8080/webhook`, триггер: Merge request events, Secret token: значение `CREV_WEBHOOK_SECRET`. Действия `open`, `update`, `reopen` ставят задачу на ревью в очередь; `close` и `merge` помечают запись в хранилище как закрытую. HTTP-обработчик возвращает ответ до завершения работы конвейера (не блокируя GitLab).
 
-**Project-to-checkout mapping is required.** `crev serve` will not review
-an unmapped project against the process working directory. Configure
-`server.projects` or, for a single repository, set `gitlab.project` to
-that path and start the process inside the checkout. Details:
-[docs/gitlab-setup.md](docs/gitlab-setup.md).
+**Обязательно наличие маппинга проекта на локальный checkout.** `crev serve` не выполняет ревью немаппированного проекта в текущем рабочем каталоге процесса. Настройте `server.projects` или, при работе с одним репозиторием, укажите путь к нему в `gitlab.project` и запустите процесс внутри этого каталога. Подробнее: [docs/gitlab-setup.md](docs/gitlab-setup.md).
 
-Compose: `docker compose -f deploy/docker-compose.yml up --build`.
+Запуск через Docker Compose: `docker compose -f deploy/docker-compose.yml up --build`.
 
-## Configuration and further docs
+## Конфигурация и дополнительная документация
 
-- [docs/configuration.md](docs/configuration.md) — every field, default
-  from `config.Default()`, pointer-versus-value semantics.
-- [docs/gitlab-setup.md](docs/gitlab-setup.md) — token, webhook, SAST
-  schema, serve mapping.
-- [docs/models.md](docs/models.md) — role-to-model assignment and
-  structured-output tiers as the client implements them.
-- [docs/extending.md](docs/extending.md) — analyzers, rule packs, context
-  providers, CodeCortex MCP.
+- [docs/configuration.md](docs/configuration.md) — описание каждого поля, значения по умолчанию из `config.Default()`, семантика указателей и обычных значений.
+- [docs/gitlab-setup.md](docs/gitlab-setup.md) — настройка токенов, вебхуков, версий схем SAST, маппинг проектов для режима serve.
+- [docs/models.md](docs/models.md) — назначение моделей по ролям и уровни структурированного вывода в реализации клиента.
+- [docs/extending.md](docs/extending.md) — подключение анализаторов, пакетов правил, провайдеров контекста и CodeCortex MCP.
 
-Reference YAML: [configs/crev.yaml](configs/crev.yaml).
+Эталонный конфигурационный файл: [configs/crev.yaml](configs/crev.yaml).
 
-## Exit codes (`crev review`)
+## Коды возврата (`crev review`)
 
-| Code | When |
+| Код | Условие |
 | --- | --- |
-| 0 | Complete run, not degraded, max finding severity below `--fail-on`. A complete empty report is 0 for every gate, including `info`. |
-| 1 | Finding meets or exceeds the gate, **or** `Degraded` / `Incomplete`. Degraded is never 0, including `--fail-on none`. |
-| 2 | Usage, config, or execution error (both/neither `--mr`/`--diff`, unknown `--fail-on`, load/validate failure). |
+| 0 | Полный успешный прогон, без деградации, максимальная критичность находок строго ниже порога `--fail-on`. Полный пустой отчёт всегда даёт 0 для любого порога, включая `info`. |
+| 1 | Найдена проблема с критичностью на уровне или выше порога `--fail-on`, **либо** установлен статус `Degraded` / `Incomplete`. Деградированный прогон никогда не возвращает 0, даже при `--fail-on none`. |
+| 2 | Ошибка использования, конфигурации или выполнения (указаны одновременно `--mr` и `--diff` или не указан ни один, неизвестное значение `--fail-on`, ошибка загрузки/валидации конфигурации). |
 
-`review.aggregate.fail_on_degraded` (default true) drives the GitLab
-commit status. The CLI exit code treats degraded/incomplete as 1
-regardless of that flag.
+Параметр `review.aggregate.fail_on_degraded` (по умолчанию true) управляет статусом коммита в GitLab. Код возврата CLI считает деградированный/неполный статус ошибкой (код 1) независимо от этого флага.
 
-## Image
+## Docker-образ
 
-Default `deploy/Dockerfile` runtime (debian:stable-slim, user `crev` uid
-1000, `ENTRYPOINT ["/usr/local/bin/crev"]`) includes clang-tidy,
-clang-format, cppcheck, ruff, mypy, and semgrep. clippy, rustfmt, go vet,
-staticcheck, and golangci-lint need `docker build --build-arg
-WITH_GO_ANALYZERS=1` and/or `WITH_RUST_ANALYZERS=1`.
+Стандартный образ `deploy/Dockerfile` (базовый образ debian:stable-slim, пользователь `crev` с uid 1000, `ENTRYPOINT ["/usr/local/bin/crev"]`) включает: clang-tidy, clang-format, cppcheck, ruff, mypy и semgrep. Для включения clippy, rustfmt, go vet, staticcheck и golangci-lint требуется сборка с аргументами `docker build --build-arg WITH_GO_ANALYZERS=1` и/или `WITH_RUST_ANALYZERS=1`.

@@ -1,315 +1,284 @@
-# Configuration
+# Конфигурация
 
-File: YAML, default path `configs/crev.yaml` (`crev --config`). Loaded by
-`config.LoadWithEnv`: `Default()`, then YAML overlay, then environment
-overrides, then `Validate()`.
+Формат файла: YAML, путь по умолчанию `configs/crev.yaml` (`crev --config`). Загрузка выполняется функцией `config.LoadWithEnv`: сначала формируется структура `Default()`, затем поверх неё накладывается YAML, далее применяются переопределения из переменных окружения и в конце вызывается `Validate()`.
 
-Secrets are never stored here. `gitlab.token_env`, `llm.api_key_env`, and
-`server.secret_token_env` name environment variables.
+Секреты никогда не сохраняются в файле конфигурации. Поля `gitlab.token_env`, `llm.api_key_env` и `server.secret_token_env` указывают лишь имена переменных окружения.
 
-## Pointer versus value
+## Указатели и обычные значения (Pointer versus value)
 
-Several overlays use pointer fields (`*bool`, `*int`, `*Duration`,
-`*float64`). YAML unmarshals onto `Default()`, so:
+Во многих секциях конфигурации используются поля-указатели (`*bool`, `*int`, `*Duration`, `*float64`). Десериализация YAML происходит поверх объекта `Default()`, поэтому действуют следующие правила:
 
-| Kind | Omitted in YAML | Explicit `false` / `0` / `0s` |
+| Тип | Отсутствует в YAML | Явное значение `false` / `0` / `0s` |
 | --- | --- | --- |
-| Pointer `*bool` (publish.inline, store.enabled, review.aggregate.summary_llm, …) | Helper returns the documented default (**on** / **true** for these) | Honoured. `false` means off. |
-| Pointer `*int` / `*Duration` with a positive default (triage.max_passes, server.workers, …) | Helper returns the constant (80, 2, 10m, …) | Often a **validation error** so a typo cannot mean “unlimited”. |
-| Pointer where zero is meaningful (`verify.dedup_proximity`, `verify.unconstrained_floor`, `verify.min_confidence`) | Helper default (2, 0.8, or `review.min_confidence`) | Honoured. Proximity `0` is same-line only; unconstrained floor `0` disables the extra floor; verify min_confidence `0` is an operator choice, not “use the default”. |
-| Value `int` (`max_findings_per_file`, `max_findings_total`) | `Default()` 5 / 25 | **Publish none**, not unlimited. |
-| Value `bool` (`publish.dry_run`, `review.critic_enabled`, `gitlab.insecure_skip_verify`) | `Default()` (dry_run false, critic_enabled true, skip_verify false) | The YAML value wins. |
+| Указатель `*bool` (`publish.inline`, `store.enabled`, `review.aggregate.summary_llm`, …) | Вспомогательная функция возвращает документированное значение по умолчанию (**включено** / **true** для этих полей) | Применяется явно. `false` означает отключение функции. |
+| Указатель `*int` / `*Duration` с положительным значением по умолчанию (`triage.max_passes`, `server.workers`, …) | Вспомогательная функция возвращает константу (80, 2, 10m, …) | Зачастую вызывает **ошибку валидации**, чтобы опечатка не привела к значению «без ограничений». |
+| Указатель, где ноль имеет смысловое значение (`verify.dedup_proximity`, `verify.unconstrained_floor`, `verify.min_confidence`) | Значение по умолчанию из хелпера (2, 0.8 или `review.min_confidence`) | Применяется явно. Близость (proximity) `0` означает только одну и ту же строку; `0` для unconstrained floor отключает дополнительный порог; `0` для verify min_confidence — это явный выбор оператора, а не «использовать значение по умолчанию». |
+| Обычное значение `int` (`max_findings_per_file`, `max_findings_total`) | Из `Default()`: 5 / 25 | **Не публиковать ничего** (0 находок), а не «без ограничений». |
+| Обычное значение `bool` (`publish.dry_run`, `review.critic_enabled`, `gitlab.insecure_skip_verify`) | Из `Default()` (`dry_run` false, `critic_enabled` true, `skip_verify` false) | Применяется значение, указанное в YAML. |
 
-The failure mode for pointers is “I set `inline: false` in my head by
-deleting the key”. Deleting the key turns the feature **on**. Write
-`inline: false` to turn it off.
+Типичная ошибка при работе с полями-указателями: «Я хотел отключить `inline`, поэтому просто удалил эту строчку». Удаление ключа оставляет функцию **включённой**. Чтобы выключить, явно напишите `inline: false`.
 
-`configs/crev.yaml` writes some pointer fields as explicit `true` for
-readability. That is the same as omitting them.
+В файле `configs/crev.yaml` некоторые поля-указатели явно прописаны как `true` для наглядности. Это эквивалентно их отсутствию.
 
-## `config.Load` and a local `--diff` run
+## `config.Load` и локальный запуск с `--diff`
 
-`Validate()` **always** requires:
+Функция `Validate()` **всегда** требует:
 
-- `llm.base_url` non-empty and an absolute `http` or `https` URL
-- `llm.timeout` positive
-- `llm.structured_output` one of `json_schema`, `vllm_structured_outputs`, `none`
-- known `review.fail_on`, confidence in `[0,1]`, unique analyzer names, …
+- `llm.base_url` не пустое и является абсолютным URL с протоколом `http` или `https`
+- `llm.timeout` положительное
+- `llm.structured_output` одно из значений: `json_schema`, `vllm_structured_outputs`, `none`
+- Корректное значение `review.fail_on`, уверенность в диапазоне `[0,1]`, уникальные имена анализаторов и т. д.
 
-`gitlab.url` may be **empty**. A non-empty value must still be an absolute
-`http`/`https` URL. `--mr` / publish call `RequireGitLabURL()`, which
-rejects empty.
+Поле `gitlab.url` может быть **пустым**. Если оно указано, оно обязано быть абсолютным `http`/`https` URL. При вызове с `--mr` и на этапе публикации вызывается метод `RequireGitLabURL()`, который отклоняет пустой URL с ошибкой.
 
-`Default()` itself leaves `llm.base_url` and `gitlab.url` empty. A file
-that omits `llm.base_url` (and does not set `CREV_LLM_BASE_URL`) will not
-load.
+Сам метод `Default()` оставляет поля `llm.base_url` и `gitlab.url` пустыми. Файл, в котором поле `llm.base_url` опущено (и не задана переменная `CREV_LLM_BASE_URL`), не сможет пройти загрузку.
 
-## Environment overrides
+## Переопределения через переменные окружения
 
-Applied after YAML, before Validate (`internal/config/env.go`):
+Применяются после разбора YAML, до вызова Validate (`internal/config/env.go`):
 
-| Variable | Sets |
+| Переменная | Что переопределяет |
 | --- | --- |
 | `CREV_GITLAB_URL` | `gitlab.url` |
 | `CREV_LLM_BASE_URL` | `llm.base_url` |
-| `CREV_REVIEW_MIN_CONFIDENCE` | `review.min_confidence` (float; invalid is a load error) |
-| `CREV_DRY_RUN` | `publish.dry_run` (bool; invalid is a load error) |
+| `CREV_REVIEW_MIN_CONFIDENCE` | `review.min_confidence` (число с плавающей точкой; некорректное значение вызывает ошибку загрузки) |
+| `CREV_DRY_RUN` | `publish.dry_run` (логическое значение; некорректное значение вызывает ошибку загрузки) |
 | `CREV_STORE_PATH` | `store.path` |
 
-Not in `applyEnv`, but read by the binary:
+Переменные, не входящие в `applyEnv`, но считываемые бинарным файлом:
 
-| Variable | How |
+| Переменная | Использование |
 | --- | --- |
-| `CREV_GITLAB_TOKEN` | Default `gitlab.token_env`. The token value. |
-| `CREV_LLM_API_KEY` | Default `llm.api_key_env`. |
-| `CREV_WEBHOOK_SECRET` | Default `server.secret_token_env`. Empty is a serve startup error. |
-| `CI_PROJECT_PATH` | `--mr` project if `--project` and `gitlab.project` are empty. |
+| `CREV_GITLAB_TOKEN` | Значение по умолчанию для `gitlab.token_env`. Содержит сам токен. |
+| `CREV_LLM_API_KEY` | Значение по умолчанию для `llm.api_key_env`. Содержит API-ключ. |
+| `CREV_WEBHOOK_SECRET` | Значение по умолчанию для `server.secret_token_env`. Если пусто — ошибка запуска сервера. |
+| `CI_PROJECT_PATH` | Проект для `--mr`, если аргумент `--project` и поле `gitlab.project` не заданы. |
 
-## Fields
+## Описание полей конфигурации
 
-Order matches `configs/crev.yaml`. **Default** is `config.Default()` or
-the helper constant when the field is a pointer omitted from `Default()`.
-The reference YAML may set a value that is not in `Default()`; those are
-called out.
+Порядок секций соответствует файлу `configs/crev.yaml`. Значение в колонке **По умолчанию** взято из `config.Default()` либо из констант хелперов, если поле является указателем, опущенным в `Default()`. Значения эталонного YAML, отличающиеся от `Default()`, оговорены отдельно.
 
 ### gitlab
 
-| Field | Default | Effect |
+| Поле | По умолчанию | Назначение |
 | --- | --- | --- |
-| `url` | empty | GitLab base URL. Empty is valid for `--diff`. Required for `--mr`. Reference YAML: `http://gitlab.local/`. |
-| `token_env` | `CREV_GITLAB_TOKEN` | Name of the env var that holds the token. |
-| `project` | empty | `path_with_namespace`. Flag `--project` wins, then this, then `CI_PROJECT_PATH`. Also the single-project key for `crev serve` (resolves to `.`). Reference YAML: `group/project`. |
-| `insecure_skip_verify` | `false` | Disables TLS verify (logs a warning once). |
-| `timeout` | `30s` | HTTP client timeout. |
+| `url` | пусто | Базовый URL экземпляра GitLab. Пустое значение допустимо для `--diff`. Обязательно для `--mr`. В эталонном YAML: `http://gitlab.local/`. |
+| `token_env` | `CREV_GITLAB_TOKEN` | Имя переменной окружения, содержащей токен доступа. |
+| `project` | пусто | Идентификатор проекта в формате `path_with_namespace`. Приоритет: флаг `--project`, затем это поле, затем `CI_PROJECT_PATH`. Также служит ключом единственного проекта для `crev serve` (сопоставляется с `.`). В эталонном YAML: `group/project`. |
+| `insecure_skip_verify` | `false` | Отключение проверки TLS-сертификатов (однократно выводит предупреждение в лог). |
+| `timeout` | `30s` | Таймаут HTTP-клиента. |
 
 ### llm
 
-| Field | Default | Effect |
+| Поле | По умолчанию | Назначение |
 | --- | --- | --- |
-| `base_url` | empty (`Validate` rejects empty) | OpenAI-compatible base, including `/v1`. Reference YAML: `http://127.0.0.1:8000/v1`. |
-| `api_key_env` | `CREV_LLM_API_KEY` | Name of the env var that holds the key. Empty key is allowed if the server does not require one. |
-| `timeout` | `120s` | Per-call HTTP timeout (client also uses 120s if this is not positive at construction). Must be positive in YAML. |
-| `structured_output` | `json_schema` | Starting constrained-output tier. See [models.md](models.md). |
-| `max_retries` | `2` | HTTP retries. `0` is valid (no retries). |
-| `default_role` | `review` | Role used when a requested role is missing. Unmapped roles log a fallback. |
-| `initial_backoff` | omitted → client `500ms` | Must be positive if set. Explicit `0s` is rejected. |
-| `max_backoff` | omitted → client `8s` | Must be positive if set. |
-| `schema_retries` | omitted → client `1` | Extra schema-validation attempts after the first. Must be positive if set. |
-| `roles.<name>.model` | see below | Required non-empty per named role. |
-| `roles.<name>.temperature` | `0` | Must be in `[0, 2]`. |
-| `roles.<name>.max_tokens` | role-specific | Prompt completion cap. |
-| `roles.<name>.seed` | `1` | Pointer; omitted in a custom role uses client default seed `1`. |
-| `roles.<name>.top_p` | omitted | Optional. |
+| `base_url` | пусто (`Validate` отклоняет пустое) | Базовый URL OpenAI-совместимого API, включая `/v1`. В эталонном YAML: `http://127.0.0.1:8000/v1`. |
+| `api_key_env` | `CREV_LLM_API_KEY` | Имя переменной окружения с API-ключом. Пустой ключ допускается, если сервер не требует авторизации. |
+| `timeout` | `120s` | Таймаут на один HTTP-запрос (клиент также выставляет 120 с, если при создании передано неположительное значение). В YAML должно быть положительным. |
+| `structured_output` | `json_schema` | Начальный уровень структурированного вывода. См. [models.md](models.md). |
+| `max_retries` | `2` | Количество повторных HTTP-попыток. Значение `0` допустимо (без повторов). |
+| `default_role` | `review` | Роль, используемая при отсутствии запрошенной. Для немаппированных ролей выводится лог об использовании резервной роли. |
+| `initial_backoff` | опущено → в клиенте `500ms` | Если задано, должно быть положительным. Явное `0s` отклоняется. |
+| `max_backoff` | опущено → в клиенте `8s` | Если задано, должно быть положительным. |
+| `schema_retries` | опущено → в клиенте `1` | Дополнительные попытки валидации схемы после первой ошибки. Должно быть положительным, если задано. |
+| `roles.<name>.model` | см. ниже | Обязательное непустое имя модели для каждой роли. |
+| `roles.<name>.temperature` | `0` | Должно быть в диапазоне `[0, 2]`. |
+| `roles.<name>.max_tokens` | зависит от роли | Лимит токенов генерации. |
+| `roles.<name>.seed` | `1` | Указатель; если опущен в пользовательской роли, используется дефолтный seed `1`. |
+| `roles.<name>.top_p` | опущено | Опциональный параметр. |
 
-Default roles (`Default()`):
+Роли по умолчанию (`Default()`):
 
-| Role | Model | max_tokens | seed |
+| Роль | Модель | max_tokens | seed |
 | --- | --- | --- | --- |
 | `triage` | `Qwen2.5-Coder-14B-Instruct` | 1024 | 1 |
-| `review` | same | 4096 | 1 |
-| `critic` | same | 2048 | 1 |
-| `architecture` | same | 4096 | 1 |
-| `summary` | same | 2048 | 1 |
+| `review` | то же | 4096 | 1 |
+| `critic` | то же | 2048 | 1 |
+| `architecture` | то же | 4096 | 1 |
+| `summary` | то же | 2048 | 1 |
 
-Temperature 0 for all. YAML merge keeps `Default()` roles and overlays
-matching keys.
+Температура для всех ролей равна 0. Слияние YAML сохраняет роли из `Default()` и переопределяет совпадающие ключи.
 
-First unreachable dial (`Op==dial`, DNS, `ECONNREFUSED` / `EHOSTUNREACH` /
-`ENETUNREACH` / `ENETDOWN`) circuit-breaks the client: later `Complete`
-calls return without HTTP.
+Первая неудачная попытка подключения (`Op==dial`, ошибка DNS, `ECONNREFUSED` / `EHOSTUNREACH` / `ENETUNREACH` / `ENETDOWN`) размыкает цепь (circuit-break): последующие вызовы `Complete` возвращают ошибку сразу, без отправки сетевых запросов.
 
 ### analyzers
 
-`Default()` has an empty list. The reference YAML lists the tools below.
-Each entry:
+В `Default()` список пуст. Эталонный YAML содержит инструменты, описанные ниже. Каждая запись содержит:
 
-| Field | Default if omitted | Effect |
+| Поле | По умолчанию при отсутствии | Назначение |
 | --- | --- | --- |
-| `name` | required | Unique. Duplicate names fail Validate. |
-| `command` | required | Binary. Looked up on `PATH`. |
-| `args` | empty | `{{.Files}}` expands to one argument per changed file. |
-| `languages` | empty = unrestricted | Runs only when the diff names one of these (`c`, `cpp`, `rust`, `go`, `python`). An empty **request** language list (empty diff / unknown extensions) skips every analyzer with `no matching language`. |
-| `format` | required at construction | Parser key in `internal/analyzers/adapters.Registry`: `clang-tidy-text`, `clang-format-diff`, `cppcheck-xml`, `clippy-json`, `rustfmt-diff`, `govet-text`, `staticcheck-json`, `golangci-lint-json`, `ruff-json`, `mypy-json`, `sarif`, `format-diff`. Unknown format is a review error. |
-| `timeout` | omitted / `0` → 120s (`internal/analyzers.exec` `defaultTimeout`) | Per-run timeout. YAML `0` or a missing field unmarshals as `Duration(0)`; the executor then substitutes 120 seconds. An omitted timeout is **not** unbounded. |
-| `optional` | `false` | Missing binary: skip if true; required analyzer failure sets `AnalyzerDegraded`. Reference YAML sets `optional: true` on every shipped analyzer. |
-| `env` | empty | Extra `KEY=value` for the child. |
-| `work_dir` | empty | Child working directory. |
+| `name` | обязательно | Уникальное имя. Дублирование имён вызывает ошибку валидации. |
+| `command` | обязательно | Исполняемый файл. Ищется в `PATH`. |
+| `args` | пусто | Шаблон `{{.Files}}` разворачивается в список аргументов по одному на каждый изменённый файл. |
+| `languages` | пусто = без ограничений | Запускается только при наличии в диффе соответствующих языков (`c`, `cpp`, `rust`, `go`, `python`). Если в диффе нет поддерживаемых языков (пустой дифф или неизвестные расширения), все анализаторы пропускаются с причиной `no matching language`. |
+| `format` | обязательно при инициализации | Ключ парсера в `internal/analyzers/adapters.Registry`: `clang-tidy-text`, `clang-format-diff`, `cppcheck-xml`, `clippy-json`, `rustfmt-diff`, `govet-text`, `staticcheck-json`, `golangci-lint-json`, `ruff-json`, `mypy-json`, `sarif`, `format-diff`. Неизвестный формат вызывает ошибку ревью. |
+| `timeout` | опущено / `0` → 120s (`internal/analyzers.exec` `defaultTimeout`) | Таймаут на выполнение одного запуска. Значение `0` в YAML или отсутствие поля десериализуется как `Duration(0)`; исполнитель заменяет его на 120 секунд. Опущенный таймаут **не является** бесконечным. |
+| `optional` | `false` | Отсутствие бинарника: пропуск, если true; сбой обязательного анализатора выставляет статус `AnalyzerDegraded`. В эталонном YAML для всех анализаторов установлено `optional: true`. |
+| `env` | пусто | Дополнительные переменные окружения `KEY=value` для дочернего процесса. |
+| `work_dir` | пусто | Рабочий каталог дочернего процесса. |
 
-Reference YAML analyzers: `clang-tidy`, `clang-format`, `cppcheck`,
-`clippy`, `rustfmt`, `go-vet`, `staticcheck`, `golangci-lint`, `ruff`,
-`mypy`, `semgrep`. Doctor probes clippy via `clippy-driver` or
-`cargo clippy -V`, not merely `cargo`.
+Анализаторы из эталонного YAML: `clang-tidy`, `clang-format`, `cppcheck`, `clippy`, `rustfmt`, `go-vet`, `staticcheck`, `golangci-lint`, `ruff`, `mypy`, `semgrep`. Команда `doctor` проверяет clippy через `clippy-driver` или `cargo clippy -V`, а не просто через наличие `cargo`.
 
 ### context
 
-| Field | Default | Effect |
+| Поле | По умолчанию | Назначение |
 | --- | --- | --- |
-| `max_tokens` | `6000` | Context pack budget passed into review/verify. |
-| `providers` | empty in `Default()` | Builtin tree-sitter is always used by `app.Review` even when YAML also lists `type: builtin`. MCP providers with `enabled: true` are added. |
+| `max_tokens` | `6000` | Бюджет пакета контекста, передаваемый на этапы review и verify. |
+| `providers` | пусто в `Default()` | Встроенный провайдер Tree-sitter всегда используется в `app.Review`, даже если в YAML указан `type: builtin`. MCP-провайдеры с флагом `enabled: true` добавляются к списку. |
 
-MCP provider fields (reference YAML `codecortex`, **enabled: false**):
+Поля MCP-провайдера (в эталонном YAML `codecortex`, **enabled: false**):
 
-| Field | Effect |
+| Поле | Назначение |
 | --- | --- |
-| `type` | `mcp` or `builtin`. |
-| `name` | Required. |
-| `command` / `args` / `cwd` | Child process. `cwd` empty uses the crev process cwd. `command` required when `type` is `mcp`. |
-| `env` | Child env. Non-empty `env` values are treated as secrets and stripped from notes/logs; child stderr is discarded. |
-| `tools` | Deny-by-default allowlist. Mapping entries must name a tool on it. |
-| `timeout` | Fallback per-call budget when `call_timeout` is omitted. Must be ≥ 0. |
-| `startup_timeout` | Handshake. Omitted → 15s. Explicit `0s` rejected. |
-| `call_timeout` | Per tool call. Omitted → 30s. Explicit `0s` rejected. |
-| `mapping` | Kind → tool. Default CodeCortex-shaped map is in `internal/context.MCPToolMapping`. |
-| `enabled` | Value bool. Reference YAML: builtin `true`, mcp `false`. A missing MCP server degrades to an empty pack + note, not a review error. |
+| `type` | `mcp` или `builtin`. |
+| `name` | Обязательное имя. |
+| `command` / `args` / `cwd` | Параметры дочернего процесса. Пустой `cwd` использует текущий каталог процесса crev. `command` обязательно, если `type: mcp`. |
+| `env` | Переменные окружения дочернего процесса. Непустые значения считаются секретами и скрываются из заметок и логов; поток stderr дочернего процесса отбрасывается. |
+| `tools` | Разрешающий список инструментов (по умолчанию запрещено всё). Записи в маппинге обязаны ссылаться на инструменты из этого списка. |
+| `timeout` | Резервный таймаут на вызов инструмента, если `call_timeout` не задан. Должен быть ≥ 0. |
+| `startup_timeout` | Таймаут на инициализацию и рукопожатие. По умолчанию 15 с. Явное значение `0s` отклоняется. |
+| `call_timeout` | Таймаут на один вызов инструмента. По умолчанию 30 с. Явное значение `0s` отклоняется. |
+| `mapping` | Сопоставление видов контекста (kind) и инструментов. Стандартный маппинг под CodeCortex задан в `internal/context.MCPToolMapping`. |
+| `enabled` | Логическое значение. В эталонном YAML: для builtin — `true`, для mcp — `false`. Недоступность MCP-сервера приводит к деградации контекста до пустого пакета с добавлением заметки, но не прерывает ревью ошибкой. |
 
 ### review
 
-| Field | Default | Effect |
+| Поле | По умолчанию | Назначение |
 | --- | --- | --- |
-| `max_findings_per_file` | `5` | Cap after rank. Explicit `0` publishes none. |
-| `max_findings_total` | `25` | Same. |
-| `min_confidence` | `0.6` | Floor in `[0,1]`. |
-| `fail_on` | `critical` | CLI/CI gate: `none`, `info`, `minor`, `major`, `critical`, `blocker`. |
-| `passes` | the eight risk classes | `correctness`, `concurrency`, `memory`, `error_handling`, `security`, `api_contract`, `resource`, `performance`. |
-| `critic_enabled` | `true` | Skip the critic when false. |
-| `max_files_reviewed` | `50` | Ingest cap (`gitdiff` / GitLab). |
-| `max_hunk_lines` | `400` | Large hunks are bounded for review. |
+| `max_findings_per_file` | `5` | Лимит находок на один файл после ранжирования. Явный `0` отключает публикацию находок. |
+| `max_findings_total` | `25` | Общий лимит находок на весь прогон. |
+| `min_confidence` | `0.6` | Нижний порог уверенности в диапазоне `[0,1]`. |
+| `fail_on` | `critical` | Порог блокировки для CLI/CI: `none`, `info`, `minor`, `major`, `critical`, `blocker`. |
+| `passes` | 8 классов риска | `correctness`, `concurrency`, `memory`, `error_handling`, `security`, `api_contract`, `resource`, `performance`. |
+| `critic_enabled` | `true` | При значении `false` этап критика пропускается. |
+| `max_files_reviewed` | `50` | Ограничение количества файлов при ингесте (`gitdiff` / GitLab). |
+| `max_hunk_lines` | `400` | Крупные фрагменты (hunks) ограничиваются этим размером для ревью. |
 
-#### review.triage (pointers)
+#### review.triage (указатели)
 
-| Field | Omitted | Explicit 0 / false |
+| Поле | При отсутствии | Явный 0 / false |
 | --- | --- | --- |
-| `max_passes` | 80 | Rejected (must be positive). |
-| `consult_model` | `true` | `false` is fully deterministic rules-only and is **not** a degraded run. |
-| `max_concurrency` | 4 | Rejected. |
-| `classes.<id>.enabled` | class on | `false` skips that risk class entirely. Unknown class id is a validation error. Pack ids such as `concurrency.go` are not class ids. |
+| `max_passes` | 80 | Отклоняется (должно быть положительным). |
+| `consult_model` | `true` | `false` включает полностью детерминированный режим работы только по правилам и **не** считается деградацией. |
+| `max_concurrency` | 4 | Отклоняется. |
+| `classes.<id>.enabled` | класс включён | `false` полностью исключает указанный класс риска. Неизвестный идентификатор класса вызывает ошибку валидации. Идентификаторы пакетов правил (например, `concurrency.go`) не являются идентификаторами классов. |
 
-#### review.executor (pointers)
+#### review.executor (указатели)
 
-| Field | Omitted | Explicit 0 |
+| Поле | При отсутствии | Явный 0 |
 | --- | --- | --- |
-| `max_concurrency` | 2 | Rejected. Distinct from triage concurrency: these are long completions. |
-| `pass_timeout` | `90s` | Rejected. No pass-level LLM retry; `internal/llm` already retries transport and schema. |
+| `max_concurrency` | 2 | Отклоняется. Отличается от параллельности triage: здесь выполняются длительные генерации LLM. |
+| `pass_timeout` | `90s` | Отклоняется. Повторные попытки вызова LLM на уровне прохода не выполняются; пакет `internal/llm` уже обрабатывает повторы на уровне транспорта и схем. |
 
-#### review.verify (pointers)
+#### review.verify (указатели)
 
-| Field | Omitted | Explicit 0 / false |
+| Поле | При отсутствии | Явный 0 / false |
 | --- | --- | --- |
-| `max_concurrency` | 4 | Rejected. |
-| `critic_timeout` | `60s` | Rejected. |
-| `dedup_proximity` | 2 | `0` = same-line only. Negative rejected. |
-| `keep_on_unusable` | `true` (keep, mark Degraded) | `false` drops findings when the critic is unusable or down. |
-| `unconstrained_floor` | `0.8` | `0` disables the extra floor for `TierExtract`. Must be in `[0,1]` if set. |
-| `min_confidence` | `review.min_confidence` | Explicit `0` is used as the floor. |
+| `max_concurrency` | 4 | Отклоняется. |
+| `critic_timeout` | `60s` | Отклоняется. |
+| `dedup_proximity` | 2 | `0` = только совпадение строчка-в-строчку. Отрицательные значения отклоняются. |
+| `keep_on_unusable` | `true` (сохранять, помечать как Degraded) | `false` приводит к отбрасыванию находок, если критик вернул некорректный ответ или недоступен. |
+| `unconstrained_floor` | `0.8` | `0` отключает дополнительный порог для уровня `TierExtract`. Если задано, должно быть в `[0,1]`. |
+| `min_confidence` | `review.min_confidence` | Явный `0` используется как реальный нулевой порог. |
 
-#### review.aggregate (pointers)
+#### review.aggregate (указатели)
 
-| Field | Omitted | Explicit false |
+| Поле | При отсутствии | Явный false |
 | --- | --- | --- |
-| `summary_llm` | `true` (role `summary`) | Deterministic fallback, **not** a degraded run. The fallback text is marked. |
-| `fail_on_degraded` | `true` | Commit status uses `fail_on` only. CLI exit code still treats degraded as 1. |
+| `summary_llm` | `true` (роль `summary`) | Детерминированный резервный текст, **не** являющийся деградацией прогона. Резервный текст помечается специальным маркером. |
+| `fail_on_degraded` | `true` | Статус коммита выставляется строго по правилу `fail_on`. Код возврата CLI всё равно возвращает 1 при деградации. |
 
-#### review.architecture (pointers)
+#### review.architecture (указатели)
 
-| Field | Omitted | Explicit 0 / false |
+| Поле | При отсутствии | Явный 0 / false |
 | --- | --- | --- |
-| `enabled` | `true` | `false` skips the pass (not an error). |
-| `max_depth` | 2 | Rejected. |
-| `max_callers` | 16 | Rejected. Remaining sites are named as omitted in the prompt. |
-| `pass_timeout` | `90s` | Rejected. |
-| `layers` | empty = no layering checks | Each layer needs `name`, non-empty `paths`. `may_depend_on` must name declared layers. Intra-layer imports are allowed; listing a layer in its own `may_depend_on` is optional. |
+| `enabled` | `true` | `false` пропускает проход (не является ошибкой). |
+| `max_depth` | 2 | Отклоняется. |
+| `max_callers` | 16 | Отклоняется. Не вошедшие места вызовов упоминаются в промпте как опущенные. |
+| `pass_timeout` | `90s` | Отклоняется. |
+| `layers` | пусто = проверки слоёв отключены | Каждый слой требует наличия `name` и непустого списка `paths`. Список `may_depend_on` должен содержать имена объявленных слоёв. Импорты внутри одного слоя разрешены; указывать слой в собственном `may_depend_on` необязательно. |
 
 #### review.packs
 
-Map of pack id → overlay. Unknown ids are a validation error. Omitted
-entries stay enabled. Pointers: omitted keeps the pack default;
-`enabled: false` and `min_confidence: 0` are explicit.
+Словарь: идентификатор пакета → переопределение. Неизвестные идентификаторы вызывают ошибку валидации. Опущенные пакеты остаются включёнными. Поля-указатели: отсутствие сохраняет настройки пакета по умолчанию; значения `enabled: false` и `min_confidence: 0` задаются явно.
 
-Identifiers (`config.KnownPackIdentifiers`): `correctness`, `concurrency`,
-`concurrency.go`, `concurrency.rust`, `memory`, `memory.c`, `memory.cpp`,
-`memory.rust`, `error_handling`, `security`, `api_contract`, `resource`,
-`performance`, `architecture`.
+Список известных идентификаторов (`config.KnownPackIdentifiers`): `correctness`, `concurrency`, `concurrency.go`, `concurrency.rust`, `memory`, `memory.c`, `memory.cpp`, `memory.rust`, `error_handling`, `security`, `api_contract`, `resource`, `performance`, `architecture`.
 
-Lookup prefers `class.language` when that pack exists and is enabled,
-else the agnostic class pack. Disabling `concurrency.go` does not skip
-Go concurrency review; disable both `concurrency.go` and `concurrency`.
+Поиск сначала ищет пакет вида `class.language`, если он существует и включён, иначе использует общий пакет `class`. Отключение `concurrency.go` не отключает анализ конкурентности в Go — для полного отключения отключите и `concurrency.go`, и `concurrency`.
 
-`severity_cap`: `info`, `minor`, `major`, `critical`, `blocker`.
+Допустимые значения `severity_cap`: `info`, `minor`, `major`, `critical`, `blocker`.
 
-### publish (pointers except dry_run and artifacts)
+### publish (все поля — указатели, кроме dry_run и artifacts)
 
-| Field | Omitted | Explicit false |
+| Поле | При отсутствии | Явный false |
 | --- | --- | --- |
-| `inline` | on | No new/updated inline comments. Existing threads for findings still in the report stay open; threads for findings that disappeared are still resolved; new findings go to the summary note. |
-| `summary` | on | Skip the summary note. |
-| `commit_status` | on | Skip the `crev` commit status. |
-| `dry_run` | `false` | Value bool. Also `CREV_DRY_RUN`. |
+| `inline` | включено | Не создавать и не обновлять inline-комментарии. Существующие треды для оставшихся находок остаются открытыми; треды для исчезнувших находок по-прежнему закрываются (resolve); новые находки отправляются в сводную заметку. |
+| `summary` | включено | Не публиковать сводную заметку. |
+| `commit_status` | включено | Не выставлять статус коммита `crev`. |
+| `dry_run` | `false` | Обычное логическое значение. Также задаётся переменной `CREV_DRY_RUN`. |
 
-`publish.artifacts`:
+Секция `publish.artifacts`:
 
-| Field | Default |
+| Поле | По умолчанию |
 | --- | --- |
 | `dir` | `.` |
 | `codequality` | `gl-code-quality-report.json` |
 | `sast` | `gl-crev-sast-report.json` |
 | `markdown` | `crev-report.md` |
-| `sast_schema_version` | `15.2.1` (must match `^[0-9]+\.[0-9]+\.[0-9]+$`) |
+| `sast_schema_version` | `15.2.1` (должно соответствовать регулярному выражению `^[0-9]+\.[0-9]+\.[0-9]+$`) |
 
-`--diff` writes these three files and does not call GitLab. `--mr` writes
-them and then publishes. `--dry-run` writes none of them.
+Команда `--diff` записывает эти три файла и не обращается к GitLab. Команда `--mr` записывает их и затем выполняет публикацию в GitLab. Флаг `--dry-run` отключает создание всех трёх файлов.
 
-SAST `scan.status` is always `success` (GitLab's enum). Honesty goes in
-`vulnerabilities` and `scan.messages`.
+Поле `scan.status` в отчёте SAST всегда имеет значение `success` (согласно enum GitLab). Сведения о неполноте/деградации помещаются в секции `vulnerabilities` и `scan.messages`.
 
-### store (pointers)
+### store (указатели)
 
-| Field | Omitted | Explicit |
+| Поле | При отсутствии | Явное значение |
 | --- | --- | --- |
-| `enabled` | `true` | `false` skips opening the database. |
-| `path` | `.crev/state.db` | Required non-empty when enabled. Overridden by `CREV_STORE_PATH`. |
-| `busy_timeout` | `5s` | Must be positive if set. |
-| `prune.max_age` | `720h` | Closed merge requests after `MarkClosed`. Published finding rows are dropped; their fingerprints are kept in `tombstone_fingerprints`; dismissed, resolved, and stuck claimed rows stay forever (they never expire — there is no store-visible state in which those human decisions are dead). `findings_pruned` is an episode flag: a later `MarkOpen` (reopen webhook) clears it so a re-abandoned merge request can be tombstoned again, including second-life published rows. The merge-request row is kept as a tombstone so comments cannot be duplicated later. Must be positive if set. |
-| `prune.max_open_age` | `720h` | Open merge requests with `last_seen_at` older than this are checked against GitLab. Closed or merged on HTTP 200 are marked closed and then follow `max_age`. Still-open ones keep their finding rows. Unreachable, unauthenticated, or 404 GitLab keeps the rows (404 is not closed) and logs a Warn per skipped lookup; if every lookup in a tick fails, Warn that stale-open published rows are not converging. crev cannot bound that growth without pruning unverified state — restore the token or close the merge request in GitLab. In-flight `claimed` findings are never deleted. Close-triggered prune is capped at 30s, same as the hourly ticker. Closed-and-aged tombstones run even if the stale-open pass hits that deadline. |
+| `enabled` | `true` | `false` отключает открытие базы данных SQLite. |
+| `path` | `.crev/state.db` | Обязательно непустое, если хранилище включено. Переопределяется переменной `CREV_STORE_PATH`. |
+| `busy_timeout` | `5s` | Должно быть положительным, если задано. |
+| `prune.max_age` | `720h` | Время хранения закрытых merge request'ов после вызова `MarkClosed`. Строки опубликованных находок удаляются; их фингерпринты сохраняются в таблице `tombstone_fingerprints`; строки со статусами dismissed, resolved и зависшие claimed сохраняются навсегда (они не истекают, так как в хранилище нет состояния, при котором эти решения человека перестали бы быть актуальными). Поле `findings_pruned` является признаком эпизода: последующий вызов `MarkOpen` (вебхук повторного открытия) сбрасывает его, позволяя повторно закрыть и сохранить в tombstone повторно заброшенный MR, включая находки из его «второй жизни». Сама запись merge request сохраняется в виде tombstone для предотвращения дублирования комментариев в будущем. Должно быть положительным, если задано. |
+| `prune.max_open_age` | `720h` | Открытые merge request'ы с `last_seen_at` старше этого значения опрашиваются через GitLab API. Если получен HTTP 200 со статусом closed или merged, они помечаются как закрытые и далее подчиняются правилу `max_age`. Реально открытые MR сохраняют свои строки находок. При недоступности GitLab, ошибках авторизации или ответе 404 строки сохраняются (404 не считается подтверждением закрытия) и выводится лог Warn для каждого пропущенного запроса; если все запросы за такт завершились ошибкой, выводится Warn о том, что устаревшие строки не сходятся. crev не может ограничить этот рост без удаления непроверенного состояния — восстановите токен или закройте MR в GitLab. Находки со статусом `claimed` в процессе обработки никогда не удаляются. Очистка по событию закрытия ограничена таймаутом 30 с, аналогично ежечасному таймеру. Очистка закрытых устаревших tombstone выполняется даже при превышении лимита времени на проверку открытых MR. |
 
-Pre-v3 databases that already had `findings_pruned=1` migrate with `pruned_fingerprints_recorded=0`. Those leftover tombstones RecoverOnly every missing fingerprint (no duplicate) and log a Warn. `crev doctor` reports `store.legacy_tombstones`. Reopening the merge request, or one `DecideAndClaim` that records the fingerprints it saw, retires RecoverOnly-all so later new findings can post. Fingerprints seen under the fail-safe stay RecoverOnly (no blind post).
+Базы данных версии до v3, у которых уже было выставлено `findings_pruned=1`, мигрируют со значением `pruned_fingerprints_recorded=0`. Эти оставшиеся tombstone применяют режим RecoverOnly ко всем отсутствующим фингерпринтам (исключая дубликаты) и пишут Warn в лог. Команда `crev doctor` сообщает о `store.legacy_tombstones`. Повторное открытие merge request'а либо один вызов `DecideAndClaim`, зафиксировавший увиденные фингерпринты, переводит режим RecoverOnly-all в обычный, позволяя публиковать новые находки. Фингерпринты, зафиксированные под защитным режимом, остаются в RecoverOnly (исключая слепую публикацию).
 
-Operator SQL:
+SQL-запрос для оператора:
 
 ```sql
 SELECT project_path, mr_iid FROM merge_requests
 WHERE findings_pruned = 1 AND pruned_fingerprints_recorded = 0;
 ```
 
-`PruneExpired` runs from `crev serve` (close/merge and an hourly ticker),
-not from `Open`.
+Функция `PruneExpired` запускается только из `crev serve` (при событиях close/merge и по ежечасному таймеру), но не при вызове `Open`.
 
-### server (pointers)
+### server (указатели)
 
-Not set in `Default()`; helpers supply constants when omitted.
+Не заполняются в `Default()`; хелперы подставляют константы при отсутствии значений.
 
-| Field | Omitted | Explicit 0 |
+| Поле | При отсутствии | Явный 0 |
 | --- | --- | --- |
-| `addr` | `:8080` | Must be `host:port` if set. |
-| `secret_token_env` | `CREV_WEBHOOK_SECRET` | Env that holds the webhook secret. |
-| `workers` | 2 | Rejected. |
-| `queue_size` | 32 | Rejected. Full queue returns 503. |
-| `shutdown_grace` | `60s` | Rejected. After this wait, in-flight jobs are cancelled and the server waits the same duration again. A job that still ignores cancellation is logged (project and `mr_iid`) and shutdown returns; the store is left open until process exit. |
-| `job_timeout` | `10m` | Rejected. Hang-kill, not a promise every pass finishes. Default triage 80 × executor concurrency 2 × 90s plus architecture 90s plus verify 60s is about an hour. A timeout publishes **nothing**. Startup warns when `job_timeout` is below that budget. Raise it for large MRs. |
-| `projects` | empty | Map `path_with_namespace` → local checkout. See [gitlab-setup.md](gitlab-setup.md). |
+| `addr` | `:8080` | Должно иметь формат `host:port`, если задано. |
+| `secret_token_env` | `CREV_WEBHOOK_SECRET` | Имя переменной окружения с секретом вебхука. |
+| `workers` | 2 | Отклоняется. |
+| `queue_size` | 32 | Отклоняется. При переполнении очереди возвращается HTTP 503. |
+| `shutdown_grace` | `60s` | Отклоняется. После ожидания этого времени выполняемые задачи отменяются, и сервер ожидает завершения ещё один аналогичный интервал. Если задача игнорирует отмену, в лог записываются проект и `mr_iid`, после чего процесс завершает процедуру остановки; дескриптор хранилища остаётся открытым вплоть до завершения процесса. |
+| `job_timeout` | `10m` | Отклоняется. Служит для принудительного прерывания зависших задач, а не гарантией завершения всех проходов. При лимитах по умолчанию (80 задач triage × параллельность 2 × 90 с + architecture 90 с + verify 60 с) худшее время выполнения составляет около часа. По таймауту не публикуется **ничего**. При старте выводится предупреждение, если `job_timeout` меньше этого расчетного времени. Увеличьте таймаут для крупных merge request'ов. |
+| `projects` | пусто | Словарь соответствия `path_with_namespace` → локальный каталог (checkout). См. [gitlab-setup.md](gitlab-setup.md). |
 
-`ReadHeaderTimeout` is set in process and is not configurable.
+Параметр `ReadHeaderTimeout` задаётся внутри процесса и не настраивается через конфигурацию.
 
 ### log
 
-| Field | Default | Effect |
+| Поле | По умолчанию | Назначение |
 | --- | --- | --- |
-| `level` | `info` | `debug`, `info`, `warn`, `error`. Unknown → info. `--log-level` overrides. |
-| `format` | `text` | `json` selects JSON slog; anything else is text. |
+| `level` | `info` | Уровни: `debug`, `info`, `warn`, `error`. Неизвестное значение → `info`. Флаг `--log-level` переопределяет это значение. |
+| `format` | `text` | Значение `json` включает форматирование JSON (slog); любое другое значение включает обычный текст. |
 
-## Validation highlights
+## Основные правила валидации
 
-- Analyzer names unique; MCP mapping tools must be on `tools`.
-- Pack and triage class identifiers are closed sets.
-- Explicit `0` on most concurrency/timeout pointers is rejected.
-- `llm.schema_retries` / backoffs: explicit `0` rejected; omit them for defaults.
-- `max_retries: 0` is valid.
+- Имена анализаторов должны быть уникальными; инструменты из маппинга MCP обязаны присутствовать в списке `tools`.
+- Идентификаторы пакетов правил и классов triage являются строго фиксированными наборами (closed sets).
+- Явный `0` для большинства указателей на таймауты и параллельность отклоняется.
+- Для `llm.schema_retries` и параметров задержек (backoff) явный `0` отклоняется; опустите их для использования значений по умолчанию.
+- Значение `max_retries: 0` является допустимым.
